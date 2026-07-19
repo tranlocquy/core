@@ -2139,6 +2139,13 @@ status_code_t gc_execute_block (char *block)
 
     // Parsing complete!
 
+#if FANUC_GCODE_DIALECT
+    // A standalone FANUC O-number identifies a program or subprogram. Internal M98 prescanning
+    // consumes subprogram O-numbers above; the main program number has no execution semantics.
+    if(gc_block.words.o && (gc_block.words.mask & ~((parameter_words_t){ .n = On, .o = On }).mask) == 0)
+        RETURN(Status_OK);
+#endif
+
 
   /* -------------------------------------------------------------------------------------
      STEP 3: Error-check all commands and values passed in this block. This step ensures all of
@@ -2259,6 +2266,20 @@ status_code_t gc_execute_block (char *block)
 #endif // NGC_PARAMETERS_ENABLE
     } else
         gc_block.words.m = Off;
+
+#if FANUC_GCODE_DIALECT
+    if(gc_block.non_modal_command == NonModal_Dwell) {
+        if(gc_block.words.x) {
+            if(gc_block.words.p || (axis_words.mask & ~bit(X_AXIS)))
+                RETURN(Status_InvalidStatement); // Ambiguous G4 dwell or motion words.
+            gc_block.values.p = gc_block.values.xyz[X_AXIS]; // G4 X is specified in seconds.
+            gc_block.words.p = On;
+            gc_block.words.x = Off;
+            axis_words.x = Off;
+        } else if(gc_block.words.p)
+            gc_block.values.p *= 0.001f; // FANUC G4 P is specified in milliseconds.
+    }
+#endif
 
     // Determine implicit axis command conditions. Axis words have been passed, but no explicit axis
     // command has been sent. If so, set axis command to current motion mode.
@@ -3381,7 +3402,11 @@ status_code_t gc_execute_block (char *block)
                         if(gc_block.words.p) {
                             if(gc_block.values.p < 0.0f)
                                 RETURN(Status_NegativeValue);
+#if FANUC_GCODE_DIALECT
+                            gc_state.canned.dwell = gc_block.values.p * 0.001f; // FANUC P is milliseconds.
+#else
                             gc_state.canned.dwell = gc_block.values.p;
+#endif
                             gc_block.words.p = Off; // Remove single-meaning value word.
                         } else if(gc_parser_flags.canned_cycle_change)
                             RETURN(Status_GcodeValueWordMissing);

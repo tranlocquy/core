@@ -197,6 +197,18 @@ or EMI triggering the related interrupt falsely or too many times.
 
 #define MAX_TOOL_NUMBER 2147483647 // Limited by max signed 32-bit value - 1
 
+/*! \def FANUC_GCODE_DIALECT
+\brief
+Enable FANUC program-file compatibility additions.
+
+When enabled, standalone `O` program-number blocks are accepted as metadata, `G4 X` specifies
+a dwell in seconds, and `P` dwell values for `G4` and canned cycles are interpreted as
+milliseconds. Other FANUC-style commands already implemented by grblHAL are unaffected.
+*/
+#if !defined FANUC_GCODE_DIALECT || defined __DOXYGEN__
+#define FANUC_GCODE_DIALECT On
+#endif
+
 // ---------------------------------------------------------------------------------------
 // ADVANCED CONFIGURATION OPTIONS:
 

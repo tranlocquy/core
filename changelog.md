@@ -4,6 +4,9 @@
 
 Core:
 
+* Added optional FANUC G-code dialect handling for standalone `O` program headers and FANUC
+  dwell timing conventions.
+
 * Updated VFS to correctly handle long working directory paths that would otherwise lead to buffer overflows. Ref. PR#986 which is a partial fix.
 > [!NOTE]
 > The underlying file systems may impose their own limits to path lengths.

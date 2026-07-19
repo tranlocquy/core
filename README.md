@@ -88,5 +88,11 @@ G/M-codes not supported by [legacy Grbl](https://github.com/gnea/grbl/wiki) are 
 
 Some [plugins](https://github.com/grblHAL/plugins) implements additional M-codes.
 
+#### FANUC compatibility
+
+This fork enables FANUC program headers and FANUC dwell timing conventions in addition to the
+extended G-code already supported by grblHAL. See [FANUC G-code compatibility](fanuc.md) for the
+supported behavior, configuration option, subprogram setup, and remaining limitations.
+
 ---
 20260618
