@@ -1,0 +1,23 @@
+diff --git a/Src/diskio.c b/Src/diskio.c
+--- a/Src/diskio.c
++++ b/Src/diskio.c
+@@ -163,3 +163,3 @@ void send_initial_clock_train(void)
+ 
+-void disk_timerproc (void)
++void disk_timerproc (void *data)
+ {
+@@ -167,2 +167,4 @@ void disk_timerproc (void)
+ 
++    (void)data;
++
+     if(!(--fatfs_ticks)) {
+diff --git a/platformio.ini b/platformio.ini
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -194,4 +194,5 @@ lib_extra_dirs =
+ [env]
+-platform = ststm32
++platform = ststm32 @ 19.7.1
+ platform_packages = framework-stm32cubeh7 @ 1.12.1
++                    toolchain-gccarmnoneeabi @ 1.140201.0
+ framework = stm32cube

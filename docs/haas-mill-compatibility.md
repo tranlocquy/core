@@ -12,6 +12,10 @@ Build the selected hardware driver and core with:
 -DHAAS_MILL_GCODE_ENABLE=1
 ```
 
+For the verified BigTreeTech Octopus Max EZ toolchain, dependency pins, target
+commands, image checks and Linux setup, follow the
+[hardware build guide](../BUILD.md).
+
 The profile requires `COMPATIBILITY_LEVEL <= 1` and enables `ENABLE_ACCELERATION_PROFILES`. Fresh settings default the subroutine pre-scan option to enabled. After installing it over an existing build, reset settings or enable bit 0 of setting `$700` so seekable-file M97 calls can resolve their local `N` targets.
 
 Optional compile-time settings are:
