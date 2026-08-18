@@ -92,11 +92,11 @@ FLASHMEM static status_code_t onFileEnd (vfs_file_t *file, status_code_t status)
         while(stream->next && (stream = stream->next));
 
         if(stream->eof_handler)
-            stream->eof_handler(file, status);
+            status = stream->eof_handler(file, status);
     }
 
     if(on_file_end)
-        on_file_end(file, status);
+        status = on_file_end(file, status);
 
     return status;
 }

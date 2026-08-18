@@ -602,6 +602,14 @@ FLASHMEM void report_ngc_parameters (void)
 
     for(idx = 0; idx < N_CoordinateSystems; idx++) {
 
+#if HAAS_MILL_GCODE_ENABLE
+        // The Haas profile deliberately ignores and cannot program native
+        // persisted G92 data. Report its effective zero value without trying
+        // to read a slot that is intentionally absent/volatile.
+        if(idx == CoordinateSystem_G92)
+            memset(&offset, 0, sizeof(offset));
+        else
+#endif
         if(!(settings_read_coord_data((coord_system_id_t)idx, &offset))) {
             grbl.report.status_message(Status_SettingReadFail);
             return;

@@ -41,6 +41,10 @@ grblHAL includes full acceleration management with look ahead. That means the co
 
 This is a port/rewrite of [grbl 1.1f](https://github.com/gnea/grbl) and should be compatible with GCode senders compliant with the specifications for that version. It should be possible to change default compile-time configurations if problems arise, eg. the default serial buffer sizes has been increased in some of the [drivers](https://github.com/grblHAL/drivers) provided.
 
+### Optional Haas mill profile
+
+This branch includes an opt-in, fail-closed Haas mill compatibility profile. Follow the [Octopus Max EZ build guide](BUILD.md) for the verified firmware workflow, and read the [supported command matrix and safety limits](docs/haas-mill-compatibility.md) before validating any posted program. The profile includes persistent H01-H16 length and D01-D16 diameter-geometry records (`G10 L10`/`L12`) plus a bounded G17 `G41`/`G42` cutter-compensation engine; the default build and native grblHAL dialect are unchanged.
+
 <sup>1</sup> This feature is only to be used for private plugins, if shared then a single call must be added to the driver code of the target processors.   
 <sup>2</sup> I do not usually recommend doing this, and I will not accept pull requests for any. However I may add a link to the github repository for any that might be made.  
 <sup>3</sup> Driver/processor dependent.  

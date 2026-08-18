@@ -60,6 +60,9 @@ typedef enum {
     NonModal_SetCoordinateOffset = 92,      //!< 92 - G92
     NonModal_ResetCoordinateOffset = 102,   //!< 102 - G92.1
     NonModal_ClearCoordinateOffset = 112,   //!< 112 - G92.2
+#if HAAS_MILL_GCODE_ENABLE
+    NonModal_HaasLookAhead = 103,           //!< 103 - G103 (only the disable form is supported)
+#endif
  #if ENABLE_ACCELERATION_PROFILES
     NonModal_RestoreCoordinateOffset = 122, //!< 122 - G92.3
     NonModal_SetAccelerationProfile = 187   //!< 187 - G187
@@ -79,6 +82,9 @@ typedef enum {
     MacroCall_NonModal = 65,                //!< 65 - G65
     MacroCall_Modal = 66,                   //!< 66 - G66
     MacroCall_Modal1 = 166,                 //!< 166 - G66.1
+#if HAAS_MILL_GCODE_ENABLE
+    MacroCall_Local97 = 97,                 //!< 97 - Haas M97 local N-line subprogram call
+#endif
     MacroCall_NonModal98 = 98,              //!< 98 - M98
 } macro_call_t;
 
@@ -569,6 +575,9 @@ typedef struct {
     bool canned_cycle_active;
 #if ENABLE_ACCELERATION_PROFILES
     float acceleration_factor;           //!< {G187} currently active factor of acceleration profile
+#if HAAS_MILL_GCODE_ENABLE
+    float junction_deviation;            //!< {G187 E} active junction-deviation analogue, -1 uses the configured default
+#endif
 #endif
     float spline_pq[2];                  //!< {G5}
 //@}
@@ -784,11 +793,11 @@ typedef union {
                  G8 :1, //!< [G43,G43.1,G49] Tool length offset
                 G10 :1, //!< [G98,G99] Return mode in canned cycles
                 G11 :1, //!< [G50,G51] Scaling
-                G12 :1, //!< [G54,G55,G56,G57,G58,G59,G59.1,G59.2,G59.3] Coordinate system selection (14)
+                G12 :1, //!< [G54-G59.3, optional Haas G110-G112/G154P1-P3] Coordinate system selection (14)
                 G13 :1, //!< [G61] Control mode (15)
                 G14 :1, //!< [G96,G97] Spindle Speed Mode (13)
                 G15 :1, //!< [G7,G8] Lathe Diameter Mode
-                G16 :1, //!< [G65,G66,G67,M98] Macro call (12)
+                G16 :1, //!< [G65,G66,G67,M97,M98] Macro call (12)
 
                  M4 :1, //!< [M0,M1,M2,M30,M99] Stopping
                  M5 :1, //!< [M62,M63,M64,M65,M66,M67,M68] Aux I/O
@@ -874,6 +883,13 @@ void gc_set_tool_offset (tool_offset_mode_t mode, uint_fast8_t idx, int32_t offs
 plane_t *gc_get_plane_data (plane_t *plane, plane_select_t select);
 axes_signals_t gc_claim_axis_words (parser_block_t *gc_block, axes_signals_t validate);
 size_t gc_macro_get_pos (macro_id_t id, vfs_file_t *file);
+
+#if CUTTER_COMP_ENABLE
+// Cutter-compensation backend hooks. Core provides weak fail-closed defaults;
+// an enabled geometry backend must override both with this exact ABI.
+void cc_init (void);
+bool cc_enable (gc_ccomp_t *comp_data, plane_t plane, coord_data_t *position);
+#endif
 
 #if NGC_PARAMETERS_ENABLE
 parameter_words_t gc_get_g65_arguments (void);
