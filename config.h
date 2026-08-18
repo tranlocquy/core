@@ -97,6 +97,129 @@ __NOTE:__ if switching to a level > 1 please reset non-volatile storage with `$R
 #define COMPATIBILITY_LEVEL 0
 #endif
 
+/*! \def HAAS_MILL_GCODE_ENABLE
+\brief Enable the opt-in Haas mill compatibility profile.
+
+This profile accepts a deliberately limited subset of Haas mill syntax and
+rejects commands whose Haas meaning conflicts with the native grblHAL
+meaning. It is not a Haas lathe profile and it does not emulate
+machine-specific Haas options or I/O.
+
+See `docs/haas-mill-compatibility.md` for the supported command matrix and
+the required safety checks.
+*/
+#if !defined HAAS_MILL_GCODE_ENABLE || defined __DOXYGEN__
+#define HAAS_MILL_GCODE_ENABLE Off
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && COMPATIBILITY_LEVEL > 1
+#error "HAAS_MILL_GCODE_ENABLE requires COMPATIBILITY_LEVEL <= 1"
+#endif
+
+/*! \def HAAS_MILL_STRICT_NUMBERS
+\brief Reject ambiguous non-zero dimensional words without a decimal point.
+
+Haas Setting 162 changes the meaning of address values that omit a decimal
+point. grblHAL has no equivalent run-time setting, so strict mode rejects
+ambiguous literals instead of guessing which scale the source program used.
+Set to \ref Off only when all input programs were posted with Haas Setting
+162 (Default To Float) enabled.
+*/
+#if !defined HAAS_MILL_STRICT_NUMBERS || defined __DOXYGEN__
+#define HAAS_MILL_STRICT_NUMBERS On
+#endif
+
+/*! \def HAAS_MILL_ALLOW_USER_MCODES
+\brief Allow user-M-code plugins to claim otherwise unsupported M-codes.
+
+This is disabled by default because a plugin written for the native grblHAL
+dialect can assign a different hardware meaning to a Haas M-code. Enable it
+only when every installed user-M-code handler has been audited for this
+profile.
+*/
+#if !defined HAAS_MILL_ALLOW_USER_MCODES || defined __DOXYGEN__
+#define HAAS_MILL_ALLOW_USER_MCODES Off
+#endif
+
+/*! \def HAAS_MILL_NATIVE_M98_ENABLE
+\brief Allow grblHAL's native M98 file-macro provider in the Haas profile.
+
+This is disabled by default because the stock SD-card provider resolves missing
+programs as `Pnnnn.macro`, not as Haas `Onnnnn` programs, and owns a separate
+call stack that core cannot safely unwind after every parser error. Enable it
+only with a provider that has been audited for Haas naming and error cleanup.
+*/
+#if !defined HAAS_MILL_NATIVE_M98_ENABLE || defined __DOXYGEN__
+#define HAAS_MILL_NATIVE_M98_ENABLE Off
+#endif
+
+/*! \def HAAS_MILL_M7_SHOWER_COOLANT_ENABLE
+\brief Map Haas M07 shower coolant to grblHAL's native mist output.
+
+This is disabled by default because a native mist output is not necessarily
+wired to a Haas-style shower coolant circuit. Enable it only after auditing
+the target machine's coolant output mapping and interlocks.
+*/
+#if !defined HAAS_MILL_M7_SHOWER_COOLANT_ENABLE || defined __DOXYGEN__
+#define HAAS_MILL_M7_SHOWER_COOLANT_ENABLE Off
+#endif
+
+/*! \def HAAS_M97_STACK_DEPTH
+\brief Maximum nesting depth for Haas M97 local subprogram calls.
+*/
+#if !defined HAAS_M97_STACK_DEPTH || defined __DOXYGEN__
+#define HAAS_M97_STACK_DEPTH 10
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && HAAS_M97_STACK_DEPTH < 1
+#error "HAAS_M97_STACK_DEPTH must be at least 1"
+#endif
+
+/*! \def HAAS_G187_DEFAULT_PROFILE
+\brief G187 profile restored by a bare G187, reset, M02 or M30.
+
+1 = rough, 2 = medium, 3 = finish.
+*/
+#if !defined HAAS_G187_DEFAULT_PROFILE || defined __DOXYGEN__
+#define HAAS_G187_DEFAULT_PROFILE 2
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && (HAAS_G187_DEFAULT_PROFILE < 1 || HAAS_G187_DEFAULT_PROFILE > 3)
+#error "HAAS_G187_DEFAULT_PROFILE must be 1, 2 or 3"
+#endif
+
+/*! \def HAAS_MILL_TOOL_REGISTERS
+\brief Number of persistent H tool-length registers enabled by default.
+
+The built-in grblHAL tool table is used for Haas H registers. Set this to a
+value from 1 through 32, or define \ref N_TOOLS directly when a board needs a
+different table size. `N_TOOLS=0` is allowed when a plugin supplies the table.
+Increasing the built-in table changes the required NVS size.
+*/
+#if !defined HAAS_MILL_TOOL_REGISTERS || defined __DOXYGEN__
+#define HAAS_MILL_TOOL_REGISTERS 16
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && !defined N_TOOLS
+#define N_TOOLS HAAS_MILL_TOOL_REGISTERS
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && (N_TOOLS < 0 || N_TOOLS > 32)
+#error "Haas mill built-in tool registers require N_TOOLS in the range 0 through 32"
+#endif
+
+/*! \def HAAS_MILL_CUTTER_COMP_ENABLE
+\brief Enable the bounded Haas 2D cutter-compensation subset.
+
+This enables persistent D registers, G10 L12 programming and compensated
+G17/G01-G03 motion. The implementation deliberately uses the bounded local
+look-ahead engine (CUTTER_COMP_ENABLE=1); the experimental global look-ahead
+mode is outside this profile.
+*/
+#if !defined HAAS_MILL_CUTTER_COMP_ENABLE || defined __DOXYGEN__
+#define HAAS_MILL_CUTTER_COMP_ENABLE 1
+#endif
+
 /*! \def ENABLE_SPINDLE_LINEARIZATION
 \brief This feature alters the spindle PWM/speed to a nonlinear output with a simple piecewise linear curve.
 
@@ -214,15 +337,26 @@ or EMI triggering the related interrupt falsely or too many times.
 #define ENABLE_PATH_BLENDING Off // Do NOT enable unless working on adding this feature!
 
 #if !defined ENABLE_ACCELERATION_PROFILES || defined __DOXYGEN__
-#define ENABLE_ACCELERATION_PROFILES Off // Enable to allow G-Code changeable acceleration profiles.
+#define ENABLE_ACCELERATION_PROFILES HAAS_MILL_GCODE_ENABLE // Enable to allow G-Code changeable acceleration profiles.
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && !ENABLE_ACCELERATION_PROFILES
+#error "HAAS_MILL_GCODE_ENABLE requires ENABLE_ACCELERATION_PROFILES"
 #endif
 
 #if !defined ENABLE_JERK_ACCELERATION || defined __DOXYGEN__
 #define ENABLE_JERK_ACCELERATION Off // Enable to use 3rd order acceleration calculations. May need more processing power, a FPU will help.
 #endif
 
-#if !defined CUTTER_COMP_ENABLE || defined __DOXYGEN__
+#if HAAS_MILL_GCODE_ENABLE && HAAS_MILL_CUTTER_COMP_ENABLE
+#undef CUTTER_COMP_ENABLE
+#define CUTTER_COMP_ENABLE 1
+#elif !defined CUTTER_COMP_ENABLE || defined __DOXYGEN__
 #define CUTTER_COMP_ENABLE Off
+#endif
+
+#if HAAS_MILL_GCODE_ENABLE && HAAS_MILL_CUTTER_COMP_ENABLE && CUTTER_COMP_ENABLE != 1
+#error "Haas mill cutter compensation requires CUTTER_COMP_ENABLE=1"
 #endif
 
 // -
@@ -886,7 +1020,9 @@ To allow store/restore of the G92 offset when \ref COMPATIBILITY_LEVEL > 1 uncom
 */
 ///@{
 #if !defined DEFAULT_DISABLE_G92_PERSISTENCE || defined __DOXYGEN__
-#if COMPATIBILITY_LEVEL <= 1
+#if HAAS_MILL_GCODE_ENABLE
+#define DEFAULT_DISABLE_G92_PERSISTENCE On
+#elif COMPATIBILITY_LEVEL <= 1
 #define DEFAULT_DISABLE_G92_PERSISTENCE Off
 #else
 #define DEFAULT_DISABLE_G92_PERSISTENCE On

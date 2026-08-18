@@ -125,7 +125,8 @@ typedef enum {
     Status_GcodeCutterCompActive = 90,
     Status_CutterCompConflict = 91,
     Status_CutterCompInvalid = 92,
-    Status_StatusMax = Status_CutterCompInvalid,
+    Status_ToolTableWriteFailed = 93,
+    Status_StatusMax = Status_ToolTableWriteFailed,
     Status_UserException = 253,
     Status_Handled,    // For internal use only
     Status_Unhandled,  // For internal use only

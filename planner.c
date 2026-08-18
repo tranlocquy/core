@@ -248,6 +248,10 @@ FLASHMEM bool plan_reset (void)
 
     memset(&pl, 0, sizeof(planner_t)); // Clear planner struct
 
+#if HAAS_MILL_GCODE_ENABLE
+    pl.previous_acceleration_factor = 1.0f;
+    pl.previous_junction_deviation = -1.0f;
+#endif
     pl.override.feed_rate = sys.override.feed_rate;
     pl.override.rapid_rate = sys.override.rapid_rate;
 
@@ -285,7 +289,12 @@ plan_block_t *plan_get_current_block (void)
 // Returns address of the last block added, if available. Called by the grblHAL simulator.
 plan_block_t *plan_get_recent_block (void)
 {
-    return block_buffer.head == block_buffer.tail ? NULL : block_buffer.head->prev;
+    // The host Simulator polls this accessor from a second thread while the
+    // planner is starting. Its ring pointers are installed sequentially, so
+    // tolerate that brief initialization window instead of dereferencing a
+    // not-yet-published head pointer.
+    return block_buffer.head == NULL || block_buffer.tail == NULL ||
+           block_buffer.head == block_buffer.tail ? NULL : block_buffer.head->prev;
 }
 
 
@@ -640,8 +649,20 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
             convert_delta_vector_to_unit_vector(junction_unit_vec);
             float junction_acceleration = limit_acceleration_by_axis_maximum(junction_unit_vec);
             float sin_theta_d2 = sqrtf(0.5f * (1.0f - junction_cos_theta)); // Trig half angle identity. Always positive.
+#if HAAS_MILL_GCODE_ENABLE
+            junction_acceleration *= min(pl.previous_acceleration_factor, pl_data->acceleration_factor);
+            float current_junction_deviation = pl_data->junction_deviation < 0.0f
+                                                ? settings.junction_deviation
+                                                : min(pl_data->junction_deviation, settings.junction_deviation);
+            float previous_junction_deviation = pl.previous_junction_deviation < 0.0f
+                                                 ? settings.junction_deviation
+                                                 : min(pl.previous_junction_deviation, settings.junction_deviation);
+            float junction_deviation = min(previous_junction_deviation, current_junction_deviation);
+#else
+            float junction_deviation = settings.junction_deviation;
+#endif
             block->max_junction_speed_sqr = max(MINIMUM_JUNCTION_SPEED * MINIMUM_JUNCTION_SPEED,
-                                                  (junction_acceleration * settings.junction_deviation * sin_theta_d2) / (1.0f - sin_theta_d2));
+                                                  (junction_acceleration * junction_deviation * sin_theta_d2) / (1.0f - sin_theta_d2));
         }
     }
 
@@ -653,6 +674,10 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
         if(!block->condition.backlash_motion) {
             // Update previous path unit_vector and planner position.
             memcpy(pl.previous_unit_vec, unit_vec, sizeof(unit_vec)); // pl.previous_unit_vec[] = unit_vec[]
+#if HAAS_MILL_GCODE_ENABLE
+            pl.previous_acceleration_factor = pl_data->acceleration_factor;
+            pl.previous_junction_deviation = pl_data->junction_deviation;
+#endif
             memcpy(pl.position, target_steps, sizeof(target_steps)); // pl.position[] = target_steps[]
         }
         // New block is all set. Update buffer head and next buffer head indices.
@@ -804,7 +829,16 @@ FLASHMEM void plan_data_init (plan_line_data_t *plan_data)
     plan_data->rate_multiplier = 1.0f;
 #endif
 #if ENABLE_ACCELERATION_PROFILES
+#if HAAS_MILL_GCODE_ENABLE
+    // Machine-managed moves (homing, parking and tool changing) are not
+    // programmed toolpath moves and must not inherit modal G187 behavior.
+    plan_data->acceleration_factor = 1.0f;
+#else
     plan_data->acceleration_factor = gc_get_accel_factor(0);
+#endif
+#if HAAS_MILL_GCODE_ENABLE
+    plan_data->junction_deviation = -1.0f;
+#endif
 #endif
 }
 

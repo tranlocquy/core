@@ -29,6 +29,9 @@
 #include "motion_control.h"
 #include "protocol.h"
 #include "state_machine.h"
+#if HAAS_MILL_GCODE_ENABLE
+#include "stream_file.h"
+#endif
 
 #if NGC_PARAMETERS_ENABLE
 #include "ngc_params.h"
@@ -47,7 +50,9 @@
 // value when converting a float (7.2 digit precision) to an integer.
 #define MAX_LINE_NUMBER 10000000
 
+#if !HAAS_MILL_GCODE_ENABLE
 #define MACH3_SCALING
+#endif
 
 // Do not change, must be same as axis indices
 #define I_VALUE X_AXIS
@@ -84,10 +89,113 @@ typedef union {
 typedef struct m98_macro {
     macro_id_t id;
     line_number_t line_number;
+#if HAAS_MILL_GCODE_ENABLE
+    line_number_t target;
+    bool local;
+    bool located;
+#endif
     vfs_file_t *file;
     size_t pos;
     struct m98_macro *next;
 } m98_macro_t;
+
+#if HAAS_MILL_GCODE_ENABLE
+
+typedef struct {
+    vfs_file_t *file;
+    size_t target_pos;
+    size_t return_pos;
+    line_number_t target;
+    line_number_t caller;
+    uint8_t repeats;
+} m97_stack_entry_t;
+
+typedef struct haas_tool_register_shadow {
+    tool_data_t data;
+    struct haas_tool_register_shadow *next;
+} haas_tool_register_shadow_t;
+
+static m97_stack_entry_t m97_stack[HAAS_M97_STACK_DEPTH];
+static haas_tool_register_shadow_t *haas_tool_register_shadow = NULL;
+static int_fast16_t m97_stack_index = -1;
+static bool m97_prescan_pending = false;
+static vfs_file_t *m97_prescan_file = NULL;
+static bool haas_file_m97_seen = false;
+static parser_state_t haas_file_state_snapshot;
+static scale_factor_t haas_file_scaling_snapshot;
+static tool_data_t *haas_file_pending_tool_snapshot = NULL;
+static vfs_file_t *haas_file_snapshot = NULL;
+static bool haas_file_check_seen = false;
+static bool haas_file_termination_valid = true;
+static on_file_open_ptr haas_on_file_open = NULL;
+static on_file_end_ptr haas_on_file_end = NULL;
+static on_stream_changed_ptr haas_on_stream_changed = NULL;
+static bool haas_file_handlers_installed = false;
+
+static void haas_tool_register_shadow_clear (void)
+{
+    haas_tool_register_shadow_t *next;
+
+    while(haas_tool_register_shadow) {
+        next = haas_tool_register_shadow->next;
+        free(haas_tool_register_shadow);
+        haas_tool_register_shadow = next;
+    }
+}
+
+static bool haas_tool_register_shadow_get (tool_id_t tool_id, tool_data_t *data)
+{
+    haas_tool_register_shadow_t *entry = haas_tool_register_shadow;
+
+    while(entry && entry->data.tool_id != tool_id)
+        entry = entry->next;
+
+    if(entry && data)
+        *data = entry->data;
+
+    return entry != NULL;
+}
+
+static status_code_t haas_tool_register_shadow_set (const tool_data_t *data)
+{
+    haas_tool_register_shadow_t *entry = haas_tool_register_shadow;
+
+    while(entry && entry->data.tool_id != data->tool_id)
+        entry = entry->next;
+
+    if(entry == NULL) {
+        if((entry = calloc(1, sizeof(haas_tool_register_shadow_t))) == NULL)
+            return Status_FlowControlOutOfMemory;
+        entry->next = haas_tool_register_shadow;
+        haas_tool_register_shadow = entry;
+    }
+
+    entry->data = *data;
+
+    return Status_OK;
+}
+
+static float haas_tool_register_length (tool_id_t tool_id, float stored_length)
+{
+    tool_data_t data;
+
+    return (state_get() == STATE_CHECK_MODE || hal.stream.state.m98_macro_prescan) &&
+           haas_tool_register_shadow_get(tool_id, &data)
+           ? data.offset.values[Z_AXIS]
+           : stored_length;
+}
+
+static float haas_tool_register_radius (tool_id_t tool_id, float stored_radius)
+{
+    tool_data_t data;
+
+    return (state_get() == STATE_CHECK_MODE || hal.stream.state.m98_macro_prescan) &&
+           haas_tool_register_shadow_get(tool_id, &data)
+           ? data.radius
+           : stored_radius;
+}
+
+#endif
 
 // Declare gc extern struct
 DCRAM parser_state_t gc_state;
@@ -156,6 +264,16 @@ parser_state_t *gc_get_state (void)
 FLASHMEM char *gc_coord_system_to_str (coord_system_id_t id)
 {
     static char buf[6];
+
+#if HAAS_MILL_GCODE_ENABLE
+    // G59.1-G59.3 are not part of the supported Haas mill surface. The same
+    // three backing slots are exposed as their canonical Haas aliases so a
+    // modal report can be fed back to this parser unchanged.
+    if(id >= CoordinateSystem_G59_1 && id <= CoordinateSystem_G59_3) {
+        strcat(strcpy(buf, "G"), uitoa((uint32_t)(110 + id - CoordinateSystem_G59_1)));
+        return buf;
+    }
+#endif
 
     uint8_t g5x = id + 54;
 
@@ -401,9 +519,25 @@ FLASHMEM axes_signals_t gc_claim_axis_words (parser_block_t *gc_block, axes_sign
 
 #if ENABLE_ACCELERATION_PROFILES
 
-//Acceleration Profiles for G187 P[x] in percent of maximum machine acceleration.
+// Acceleration profiles for G187.
 float gc_get_accel_factor (uint8_t profile)
 {
+#if HAAS_MILL_GCODE_ENABLE
+    // Haas does not publish an acceleration percentage for its rough, medium
+    // and finish profiles. These conservative factors provide a deterministic
+    // grblHAL analogue; G187 E independently controls the junction tolerance.
+    PROGMEM static const float lookup[] = {
+        0.0f, // P0 is resolved to HAAS_G187_DEFAULT_PROFILE below.
+        1.0f, // P1 - rough
+        0.6f, // P2 - medium
+        0.2f  // P3 - finish
+    };
+
+    if(profile == 0)
+        profile = HAAS_G187_DEFAULT_PROFILE;
+
+    return lookup[profile <= 3 ? profile : HAAS_G187_DEFAULT_PROFILE];
+#else
     PROGMEM static const float lookup[] = {
         1.0f,   // 100% - Roughing - Max Acceleration Default
         0.8f,   // 80% - Semi Roughing
@@ -413,6 +547,7 @@ float gc_get_accel_factor (uint8_t profile)
     };
 
     return lookup[profile >= (sizeof(lookup) / sizeof(float)) ? 0 : profile];
+#endif
 }
 
 #endif // ENABLE_ACCELERATION_PROFILES
@@ -644,12 +779,32 @@ FLASHMEM static m98_macro_t *macro_find (macro_id_t id)
     m98_macro_t *sub;
 
     if((sub = m98_macros)) do {
-        if(sub->id == id)
+        if(sub->id == id
+#if HAAS_MILL_GCODE_ENABLE
+            && !sub->local
+#endif
+        )
             break;
     } while((sub = sub->next));
 
     return sub;
 }
+
+#if HAAS_MILL_GCODE_ENABLE
+
+FLASHMEM static m98_macro_t *macro_find_local (line_number_t target, vfs_file_t *file)
+{
+    m98_macro_t *sub;
+
+    if((sub = m98_macros)) do {
+        if(sub->local && sub->target == target && sub->file == file)
+            break;
+    } while((sub = sub->next));
+
+    return sub;
+}
+
+#endif
 
 FLASHMEM size_t gc_macro_get_pos (macro_id_t id, vfs_file_t *file)
 {
@@ -680,7 +835,158 @@ FLASHMEM static void macros_clear (void)
         next = m98_macros->next;
         free(m98_macros);
     } while((m98_macros = next));
+
+#if HAAS_MILL_GCODE_ENABLE
+    m97_stack_index = -1;
+    m97_prescan_pending = false;
+    m97_prescan_file = NULL;
+    haas_file_m97_seen = false;
+    haas_file_snapshot = NULL;
+    haas_file_check_seen = false;
+    haas_file_termination_valid = true;
+#endif
 }
+
+#if HAAS_MILL_GCODE_ENABLE
+
+static status_code_t macro_local_validate (vfs_file_t *file);
+static bool macro_file_has_line_ending (vfs_file_t *file);
+
+FLASHMEM static bool haas_file_restore_snapshot (vfs_file_t *file)
+{
+    if(file == NULL || haas_file_snapshot != file)
+        return false;
+
+    gc_state = haas_file_state_snapshot;
+    scale_factor = haas_file_scaling_snapshot;
+    pending_tool = haas_file_pending_tool_snapshot;
+
+#if CUTTER_COMP_ENABLE
+    // Parser snapshots cannot serialize the geometry engine's buffered move.
+    // A streamed preflight is therefore only restorable from G40; discard any
+    // check-pass geometry instead of allowing it to leak into live execution.
+    cc_init();
+    if(gc_state.modal.cutter_comp.side != CComp_Off)
+        return false;
+#endif
+
+    return true;
+}
+
+FLASHMEM static status_code_t onHaasFileOpen (const char *filename, vfs_file_t *file, bool stream)
+{
+#if CUTTER_COMP_ENABLE
+    // A streamed preflight can snapshot parser state, but it cannot serialize
+    // the geometry engine's pending compensated move. Starting a new job in
+    // the middle of a contour would therefore make a later restore advertise
+    // G41/G42 while the engine had already been discarded.
+    if(stream && gc_state.modal.cutter_comp.side != CComp_Off)
+        return Status_CutterCompConflict;
+#endif
+
+    // A new streamed job is a new subprogram namespace. Clear both label and
+    // return state before a VFS allocator can reuse an old handle address.
+    if(stream) {
+        haas_tool_register_shadow_clear();
+        macros_clear();
+    }
+
+    status_code_t status = haas_on_file_open ? haas_on_file_open(filename, file, stream) : Status_Unhandled;
+
+    // Capture after the prior handler so any legitimate per-job parser/tool
+    // setup it performs becomes part of the runtime baseline.
+    if(stream && status != Status_OK) {
+        haas_file_state_snapshot = gc_state;
+        haas_file_scaling_snapshot = scale_factor;
+        haas_file_pending_tool_snapshot = pending_tool;
+        haas_file_snapshot = file;
+        haas_file_check_seen = false;
+        haas_file_termination_valid = macro_file_has_line_ending(file);
+    }
+
+    return status;
+}
+
+FLASHMEM static status_code_t onHaasFileEnd (vfs_file_t *file, status_code_t status)
+{
+    bool owns_namespace = haas_file_snapshot == file ||
+                          (m97_stack_index >= 0 && m97_stack[m97_stack_index].file == file);
+
+    for(m98_macro_t *sub = m98_macros; !owns_namespace && sub; sub = sub->next)
+        owns_namespace = sub->file == file;
+
+    bool prescan = hal.stream.state.m98_macro_prescan;
+
+#if CUTTER_COMP_ENABLE
+    bool incomplete_cutter_comp = !prescan && gc_state.modal.cutter_comp.side != CComp_Off;
+
+    if(incomplete_cutter_comp)
+        status = Status_CutterCompConflict;
+#endif
+
+    if(prescan && status == Status_OK)
+        status = macro_local_validate(file);
+
+    status = haas_on_file_end ? haas_on_file_end(file, status) : status;
+
+    if(owns_namespace && !prescan) {
+        if(haas_file_snapshot == file)
+            haas_file_restore_snapshot(file);
+        haas_tool_register_shadow_clear();
+        macros_clear();
+    }
+
+#if CUTTER_COMP_ENABLE
+    if(incomplete_cutter_comp) {
+        // Never flush an unterminated contour at EOF: its final buffered move
+        // has no validated G40 departure. Discard the engine state and leave
+        // the parser in G40 after surfacing the file error.
+        gc_state.ccomp_off = false;
+        gc_state.modal.cutter_comp = (gc_ccomp_t){0};
+        cc_init();
+    }
+#endif
+
+    return status;
+}
+
+FLASHMEM static void onHaasStreamChanged (stream_type_t type)
+{
+    if(haas_on_stream_changed)
+        haas_on_stream_changed(type);
+
+    // The SD provider may temporarily change the client stream while retaining
+    // or rebinding the file stream. Inspect its final state before teardown.
+    if(hal.stream.type != StreamType_File && hal.stream.file == NULL) {
+        if(haas_file_snapshot)
+            haas_file_restore_snapshot(haas_file_snapshot);
+        haas_tool_register_shadow_clear();
+        macros_clear();
+    }
+}
+
+FLASHMEM static bool macro_local_active (void)
+{
+    if(m97_stack_index >= 0 && m97_stack[m97_stack_index].file != hal.stream.file)
+        m97_stack_index = -1;
+
+    return m97_stack_index >= 0;
+}
+
+FLASHMEM static status_code_t macro_local_validate (vfs_file_t *file)
+{
+    m98_macro_t *sub = m98_macros;
+
+    while(sub) {
+        if(sub->local && sub->file == file && !sub->located)
+            return Status_GcodeValueOutOfRange;
+        sub = sub->next;
+    }
+
+    return Status_OK;
+}
+
+#endif
 
 FLASHMEM static status_code_t macro_add (macro_id_t id, line_number_t line_number, vfs_file_t *file)
 {
@@ -701,6 +1007,132 @@ FLASHMEM static status_code_t macro_add (macro_id_t id, line_number_t line_numbe
 
     return sub ? Status_OK : Status_FlowControlOutOfMemory;
 }
+
+#if HAAS_MILL_GCODE_ENABLE
+
+FLASHMEM static bool macro_file_seekable (vfs_file_t *file)
+{
+    const vfs_t *fs = file ? (const vfs_t *)file->fs : NULL;
+
+    return fs && fs->ftell && fs->fseek;
+}
+
+FLASHMEM static bool macro_seek_position (vfs_file_t *file, size_t position)
+{
+    if(!macro_file_seekable(file))
+        return false;
+
+    // VFS adapters are not uniform: FatFs returns zero on success, while
+    // LittleFS returns the resulting (often non-zero) file position. Verify
+    // the observable position instead of imposing either provider convention.
+    int result = vfs_seek(file, position);
+
+    return result >= 0 && vfs_tell(file) == position;
+}
+
+FLASHMEM static bool macro_file_has_line_ending (vfs_file_t *file)
+{
+    const vfs_t *fs = file ? (const vfs_t *)file->fs : NULL;
+
+    // Empty files are harmless. If a provider does not expose random-access
+    // reads the runtime transition guard remains the fallback; normal VFS file
+    // providers are checked before CHECK_MODE parses their first block.
+    if(file == NULL || file->size == 0 || fs == NULL || fs->fread == NULL ||
+       fs->ftell == NULL || fs->fseek == NULL)
+        return true;
+
+    size_t position = vfs_tell(file);
+    char last = '\0';
+    bool valid = macro_seek_position(file, file->size - 1) &&
+                 vfs_read(&last, sizeof(char), 1, file) == 1 &&
+                 (last == ASCII_CR || last == ASCII_LF);
+
+    return macro_seek_position(file, position) && valid;
+}
+
+FLASHMEM static bool macro_seek (vfs_file_t *file, size_t pos, line_number_t line_number)
+{
+    if(!macro_seek_position(file, pos))
+        return false;
+
+    if(line_number && grbl.on_line_number_assigned)
+        grbl.on_line_number_assigned(line_number);
+
+    return true;
+}
+
+FLASHMEM static status_code_t macro_add_local (line_number_t target, line_number_t line_number, vfs_file_t *file)
+{
+    m98_macro_t *sub = macro_find_local(target, file);
+
+    if(sub == NULL && (sub = calloc(1, sizeof(m98_macro_t)))) {
+        sub->local = true;
+        sub->target = target;
+        sub->file = file;
+        sub->line_number = line_number;
+        if(m98_macros) {
+            m98_macro_t *add = m98_macros;
+            while(add->next)
+                add = add->next;
+            add->next = sub;
+        } else
+            m98_macros = sub;
+    }
+
+    return sub ? Status_OK : Status_FlowControlOutOfMemory;
+}
+
+FLASHMEM static status_code_t macro_call_local (line_number_t target, line_number_t caller, uint8_t repeats)
+{
+    m98_macro_t *sub = macro_find_local(target, hal.stream.file);
+
+    if(sub == NULL || sub->file != hal.stream.file || !sub->located || !macro_file_seekable(hal.stream.file))
+        return Status_GcodeValueOutOfRange;
+
+    if(m97_stack_index >= (HAAS_M97_STACK_DEPTH - 1))
+        return Status_FlowControlStackOverflow;
+
+    size_t return_pos = vfs_tell(hal.stream.file);
+
+    if(!macro_seek(hal.stream.file, sub->pos, target))
+        return Status_FileReadError;
+
+    m97_stack_entry_t *call = &m97_stack[++m97_stack_index];
+
+    call->file = hal.stream.file;
+    call->target_pos = sub->pos;
+    call->return_pos = return_pos;
+    call->target = target;
+    call->caller = caller;
+    call->repeats = repeats;
+
+    return Status_OK;
+}
+
+FLASHMEM static status_code_t macro_return_local (bool *handled)
+{
+    *handled = false;
+
+    if(!macro_local_active())
+        return Status_OK;
+
+    m97_stack_entry_t *call = &m97_stack[m97_stack_index];
+    *handled = true;
+
+    if(call->repeats > 1) {
+        if(!macro_seek(call->file, call->target_pos, call->target))
+            return Status_FileReadError;
+        call->repeats--;
+    } else {
+        if(!macro_seek(call->file, call->return_pos, call->caller))
+            return Status_FileReadError;
+        m97_stack_index--;
+    }
+
+    return Status_OK;
+}
+
+#endif
 
 FLASHMEM static status_code_t macro_call (macro_id_t macro, line_number_t line_number, parameter_words_t args, uint8_t repeats)
 {
@@ -727,6 +1159,20 @@ static status_code_t gc_at_exit (status_code_t status)
 
         // Clear any pending output commands
         gc_clear_output_commands(output_commands);
+
+#if HAAS_MILL_GCODE_ENABLE
+        // A streamed file's first pass is validation-only. If that pass fails,
+        // put every simulated parser/override/spindle value back before the
+        // namespace is cleared and the provider closes the job.
+        if(state_get() == STATE_CHECK_MODE)
+            haas_file_restore_snapshot(hal.stream.file);
+
+        // Keep an interactive CHECK session internally consistent after a
+        // rejected block. A streamed validation job is instead rolled back
+        // and discarded as one transaction.
+        if(hal.stream.file || haas_file_snapshot)
+            haas_tool_register_shadow_clear();
+#endif
 
         // Clear any registered M98 macros
         macros_clear();
@@ -757,6 +1203,9 @@ static void onSettingsChanged (settings_t *settings, settings_changed_flags_t ch
 
 FLASHMEM void gc_init (bool stop)
 {
+#if HAAS_MILL_GCODE_ENABLE
+    haas_tool_register_shadow_clear();
+#endif
 #if COMPATIBILITY_LEVEL > 1
         memset(&gc_state, 0, sizeof(parser_state_t));
         gc_state.tool = grbl.tool_table.get_tool(0)->data;
@@ -780,13 +1229,17 @@ FLASHMEM void gc_init (bool stop)
 #endif
     } else {
 
+#if !HAAS_MILL_GCODE_ENABLE
         coord_data_t tlo;
-        coord_system_id_t coord_system_id = gc_state.modal.g5x_offset.id;
         tool_offset_mode_t tool_offset_mode = gc_state.modal.tool_offset_mode;
 
         memcpy(&tlo, gc_state.modal.tool_length_offset, sizeof(coord_data_t));
+#endif
+        coord_system_id_t coord_system_id = gc_state.modal.g5x_offset.id;
         memset(&gc_state, 0, offsetof(parser_state_t, g92_offset));
+#if !HAAS_MILL_GCODE_ENABLE
         memcpy(gc_state.modal.tool_length_offset, &tlo, sizeof(coord_data_t));
+#endif
         gc_state.tool_pending = gc_state.tool->tool_id;
 
         if(hal.tool.select)
@@ -795,7 +1248,9 @@ FLASHMEM void gc_init (bool stop)
         if(stop) {
             // Restore offsets, tool offset mode
             gc_state.modal.g5x_offset.id = coord_system_id;
+#if !HAAS_MILL_GCODE_ENABLE
             gc_state.modal.tool_offset_mode = tool_offset_mode;
+#endif
         }
     }
 #endif
@@ -804,6 +1259,18 @@ FLASHMEM void gc_init (bool stop)
         settings_changed = grbl.on_settings_changed;
         grbl.on_settings_changed = onSettingsChanged;
     }
+
+#if HAAS_MILL_GCODE_ENABLE
+    if(!haas_file_handlers_installed) {
+        haas_on_file_open = grbl.on_file_open;
+        grbl.on_file_open = onHaasFileOpen;
+        haas_on_file_end = grbl.on_file_end;
+        grbl.on_file_end = onHaasFileEnd;
+        haas_on_stream_changed = grbl.on_stream_changed;
+        grbl.on_stream_changed = onHaasStreamChanged;
+        haas_file_handlers_installed = true;
+    }
+#endif
 
     // Clear any pending output commands etc...
     gc_at_exit(Status_UserException);
@@ -831,12 +1298,20 @@ FLASHMEM void gc_init (bool stop)
     if (!settings_read_coord_data(gc_state.modal.g5x_offset.id, &gc_state.modal.g5x_offset.data))
         grbl.report.status_message(Status_SettingReadFail);
 
+#if HAAS_MILL_GCODE_ENABLE
+    // Every G92 form is rejected by this profile, so a native-dialect offset
+    // persisted in NVS must not remain as a hidden, un-clearable transform.
+    gc_state.g92_offset_applied = false;
+    memset(&gc_state.g92_offset, 0, sizeof(gc_state.g92_offset));
+    memset(gc_state.offset_queue, 0, sizeof(gc_state.offset_queue));
+#else
     if(sys.cold_start && !settings.flags.g92_is_volatile) {
         if(!settings_read_coord_data(CoordinateSystem_G92, &gc_state.g92_offset))
             grbl.report.status_message(Status_SettingReadFail);
         else
             memcpy(&gc_state.offset_queue[gc_state.offset_id], gc_state.g92_offset.coord.values, sizeof(coord_data_t));
     }
+#endif
 
     if(grbl.on_wco_changed && (!sys.cold_start ||
                                 !is0_position_vector(gc_state.modal.g5x_offset.data.coord.values) ||
@@ -851,6 +1326,9 @@ FLASHMEM void gc_init (bool stop)
 #endif
 #if ENABLE_ACCELERATION_PROFILES
     gc_state.modal.acceleration_factor = gc_get_accel_factor(0); // Initialize machine with default
+#if HAAS_MILL_GCODE_ENABLE
+    gc_state.modal.junction_deviation = -1.0f;
+#endif
 #endif
 
 
@@ -968,9 +1446,18 @@ FLASHMEM static void tool_offset_apply (tool_offset_mode_t mode, tool_id_t tool,
                 break;
 
             case ToolLengthOffset_Enable: // G43
-                if(gc_state.modal.tool_length_offset[idx] != tool_data->offset.values[idx]) {
+                {
+#if HAAS_MILL_GCODE_ENABLE
+                    float new_offset = idx == Z_AXIS
+                                       ? haas_tool_register_length(tool, tool_data->offset.values[idx])
+                                       : 0.0f;
+#else
+                    float new_offset = tool_data->offset.values[idx];
+#endif
+                if(gc_state.modal.tool_length_offset[idx] != new_offset) {
                     tlo_changed = true;
-                    gc_state.modal.tool_length_offset[idx] = tool_data->offset.values[idx];
+                    gc_state.modal.tool_length_offset[idx] = new_offset;
+                }
                 }
                 break;
 
@@ -1173,7 +1660,7 @@ char *gc_normalize_block (char *block, status_code_t *status, char **message)
 // In this function, all units and positions are converted and exported to internal functions
 // in terms of (mm, mm/min) and absolute machine coordinates, respectively.
 
-status_code_t gc_execute_block (char *block)
+static status_code_t gc_execute_block_internal (char *block)
 {
     PROGMEM static const parameter_words_t axis_words_mask = {
         .x = On,
@@ -1272,8 +1759,46 @@ status_code_t gc_execute_block (char *block)
     if(status != Status_OK)
         RETURN(status);
 
+#if HAAS_MILL_GCODE_ENABLE
+    if(settings.mode != Mode_Standard) {
+        free(message);
+        RETURN(Status_GcodeUnsupportedCommand); // This profile is mill-only, never lathe or laser mode.
+    }
+
+#if NGC_EXPRESSIONS_ENABLE
+    // Native NGC expressions and flow control only overlap a small portion of
+    // Haas macro syntax. Reject them everywhere instead of evaluating a line
+    // with different variable scope, argument scaling or control-flow rules.
+    if(strchr(block, '#'))
+        RETURN(Status_GcodeUnsupportedCommand);
+
+    const char *o_word = strchr(block, 'O');
+    if(o_word) {
+        const char *cursor = o_word + 1;
+
+        if(*cursor < '0' || *cursor > '9')
+            RETURN(Status_GcodeUnsupportedCommand);
+
+        while(*cursor >= '0' && *cursor <= '9')
+            cursor++;
+
+        if(*cursor != '\0')
+            RETURN(Status_GcodeUnsupportedCommand); // Only a numeric, standalone O header is supported.
+    }
+#endif
+#endif
+
     // Determine if the line is a program start/end marker.
     if(*block == CMD_PROGRAM_DEMARCATION && block[1] == '\0') {
+
+#if HAAS_MILL_GCODE_ENABLE && CUTTER_COMP_ENABLE
+        bool closing_demarcation = gc_state.file_stream
+                                   ? (!fs_changed && gc_state.file_run)
+                                   : gc_state.file_run;
+
+        if(closing_demarcation && gc_state.modal.cutter_comp.side != CComp_Off)
+            RETURN(Status_CutterCompConflict);
+#endif
 
         *block = '\0';
 
@@ -1323,6 +1848,20 @@ status_code_t gc_execute_block (char *block)
     modal_groups_t command_words = {0};         // Bitfield for tracking G and M command words. Also used for modal group violations.
     gc_parser_flags_t gc_parser_flags = {0};    // Parser flags for handling special cases.
     parameter_words_t user_words = {0};         // User M-code words "taken"
+#if HAAS_MILL_GCODE_ENABLE
+    bool haas_wcs_select = false;
+    bool p_has_decimal = false, p_is_literal = false;
+    bool p_fraction_nonzero = false, d_fraction_nonzero = false;
+    bool ccomp_turning_on = false, ccomp_turning_off = false;
+    uint_fast8_t mcode_count = 0;
+    bool scaling_change_pending = false;
+    scale_factor_t pending_scale_factor = scale_factor;
+    gc_canned_t pending_canned = gc_state.canned;
+    bool tool_register_write_pending = false;
+    tool_data_t pending_tool_register;
+    coord_data_t pending_tool_length_offset;
+    memcpy(pending_tool_length_offset.values, gc_state.modal.tool_length_offset, sizeof(pending_tool_length_offset.values));
+#endif
 #if NGC_EXPRESSIONS_ENABLE
     bool skip_blocks = gc_state.skip_blocks && *block != 'N';   // Parse line number if present (first word) in blocks to be skipped.
 #endif
@@ -1366,11 +1905,19 @@ status_code_t gc_execute_block (char *block)
 
         // Import the next g-code word, expecting a letter followed by a value. Otherwise, error out.
 
+#if HAAS_MILL_GCODE_ENABLE
+        uint_fast8_t value_start = char_counter;
+#endif
+
 #if NGC_EXPRESSIONS_ENABLE
 
         status_code_t status;
 
         if(letter == '#') {
+
+#if HAAS_MILL_GCODE_ENABLE
+            RETURN(Status_GcodeUnsupportedCommand); // Full Haas macro assignment semantics are not implemented.
+#endif
 
             if(skip_blocks)
                 return Status_OK;
@@ -1413,6 +1960,11 @@ status_code_t gc_execute_block (char *block)
 
         } else if(letter == 'O') {
 
+#if HAAS_MILL_GCODE_ENABLE
+            if(block[char_counter] == '[' || block[char_counter] == '<')
+                RETURN(Status_GcodeUnsupportedCommand); // Haas macro flow control is outside this profile.
+#endif
+
             gc_block.words.n = Off; // Hack to allow line number with O word
 
             if(block[char_counter] == '[') {
@@ -1435,7 +1987,10 @@ status_code_t gc_execute_block (char *block)
             }
         }
 
-        if((gc_block.words.mask & o_label.mask) && (gc_block.words.mask & ~o_label.mask) == 0) {
+        // Only dispatch expression flow control after an O label has actually
+        // been parsed. A plain numeric Haas program header (O12345) reaches
+        // this point before the ordinary value-word parser has set the O bit.
+        if(gc_block.words.o && (gc_block.words.mask & ~o_label.mask) == 0) {
 
             if(grbl.on_line_number_assigned)
                 gc_block.values.n = (int32_t)grbl.on_line_number_assigned((line_number_t)gc_block.values.n);
@@ -1476,6 +2031,53 @@ status_code_t gc_execute_block (char *block)
 
 #endif
 
+#if HAAS_MILL_GCODE_ENABLE
+        bool value_has_decimal = false, value_fraction_nonzero = false, value_is_literal = !isnan(value);
+
+        if(value_is_literal) {
+            uint_fast8_t c = value_start;
+            bool after_decimal = false;
+
+            while(c < char_counter) {
+                value_has_decimal = value_has_decimal || block[c] == '.';
+                if(block[c] == '.')
+                    after_decimal = true;
+                else if(after_decimal && block[c] >= '1' && block[c] <= '9')
+                    value_fraction_nonzero = true;
+                if(block[c] == '[' || block[c] == ']' || block[c] == '#' || block[c] == '<' || block[c] == '>')
+                    value_is_literal = false;
+                c++;
+            }
+        }
+
+        if(letter == 'P') {
+            p_has_decimal = value_has_decimal;
+            p_is_literal = value_is_literal;
+            p_fraction_nonzero = value_fraction_nonzero;
+        }
+
+        if(letter == 'D')
+            d_fraction_nonzero = value_fraction_nonzero;
+
+        if(letter == 'A' || letter == 'B' || letter == 'C' ||
+           letter == 'U' || letter == 'V' || letter == 'W')
+            RETURN(Status_GcodeUnsupportedCommand); // Rotary/lathe axes are outside the audited three-axis profile.
+
+        // Preserve the sign until N validation. Casting a negative float to
+        // uint32_t first can manufacture a fractional mantissa and report the
+        // wrong error before the range check below.
+        if(letter == 'N' && value < 0.0f)
+            RETURN(Status_NegativeValue);
+
+        if((letter == 'G' || letter == 'M') && (value < 0.0f || (double)value > (double)UINT32_MAX))
+            RETURN(Status_GcodeValueOutOfRange);
+
+#if HAAS_MILL_STRICT_NUMBERS
+        if(value_is_literal && !value_has_decimal && value != 0.0f && strchr("ABCEFIJKQRUVWXYZ", letter))
+            RETURN(Status_BadNumberFormat);
+#endif
+#endif
+
         // Convert values to smaller uint8 significand and mantissa values for parsing this word.
         // NOTE: Mantissa is multiplied by 100 to catch non-integer command values. This is more
         // accurate than the NIST gcode requirement of x10 when used for commands, but not quite
@@ -1484,8 +2086,14 @@ status_code_t gc_execute_block (char *block)
         // we would simply need to change the mantissa to int16, but this add compiled flash space.
         // Maybe update this later.
         if(!isnan(value)) {
+#if HAAS_MILL_GCODE_ENABLE
+            float truncated = truncf(value);
+            int_value = truncated >= 0.0f && (double)truncated <= (double)UINT32_MAX ? (uint32_t)truncated : 0;
+            mantissa = (uint_fast16_t)roundf(100.0f * fabsf(value - truncated));
+#else
             int_value = (uint32_t)truncf(value);
             mantissa = (uint_fast16_t)roundf(100.0f * (value - int_value));
+#endif
         }
         // NOTE: Rounding must be used to catch small floating point errors.
 
@@ -1507,6 +2115,47 @@ status_code_t gc_execute_block (char *block)
 
                 user_mcode = UserMCode_Unsupported;
                 word_bit.modal_group.mask = 0;
+
+#if HAAS_MILL_GCODE_ENABLE
+                // These codes either are not Haas mill codes or have a Haas
+                // meaning that conflicts with the native grblHAL meaning.
+                // Fail closed instead of risking unintended motion or I/O.
+                if(int_value == 10 && value_fraction_nonzero)
+                    RETURN(Status_GcodeCommandValueNotInteger); // Do not round typoed G10.x into a tool-table write.
+
+                switch(int_value) {
+                    case 5: case 7: case 8: case 30: case 33: case 38:
+                    case 61: case 64: case 65: case 66: case 67:
+                    case 70: case 71: case 72: case 76: case 84: case 85: case 86:
+                    case 89: case 96: case 97:
+                        RETURN(Status_GcodeUnsupportedCommand);
+
+                    case 41: case 42:
+#if HAAS_MILL_CUTTER_COMP_ENABLE
+                        if(mantissa != 0 || value_fraction_nonzero)
+                            RETURN(Status_GcodeUnsupportedCommand); // G41.1/G42.1 and rounded spellings are not Haas D-register commands.
+                        break;
+#else
+                        RETURN(Status_GcodeUnsupportedCommand);
+#endif
+
+                    case 43:
+                        if(mantissa != 0) // Haas mill profile supports G43, not native G43.1/G43.2 extensions.
+                            RETURN(Status_GcodeUnsupportedCommand);
+                        break;
+
+                    case 28:
+                        if(mantissa != 0) // G28.1 is a native stored-position command, not Haas G28.
+                            RETURN(Status_GcodeUnsupportedCommand);
+                        break;
+
+                    case 92:
+                        RETURN(Status_GcodeUnsupportedCommand); // Coordinate-shift/persistence semantics are not implemented.
+
+                    default:
+                        break;
+                }
+#endif // HAAS_MILL_GCODE_ENABLE
 
                 switch(int_value) {
 
@@ -1544,6 +2193,13 @@ status_code_t gc_execute_block (char *block)
                         }
                         break;
 
+#if HAAS_MILL_GCODE_ENABLE
+                    case 103:
+                        word_bit.modal_group.G0 = On;
+                        gc_block.non_modal_command = NonModal_HaasLookAhead;
+                        break;
+#endif
+
                     case 33: case 76:
                         if(axis_command)
                             RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
@@ -1568,8 +2224,13 @@ status_code_t gc_execute_block (char *block)
 
                         // Check for G0/1/2/3/38 being called with G10/28/30/92 on same block.
                         // * G43.1 is also an axis command but is not explicitly defined this way.
-                        if (axis_command)
+                        if (axis_command) {
+#if HAAS_MILL_GCODE_ENABLE
+                            if(axis_command == AxisCommand_Scaling)
+                                RETURN(Status_GcodeUnsupportedCommand);
+#endif
                             RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
+                        }
                         axis_command = AxisCommand_MotionMode;
                         // No break. Continues to next line.
 
@@ -1669,7 +2330,11 @@ status_code_t gc_execute_block (char *block)
                         // NOTE: cannot find the NIST statement referenced above, changed to match LinuxCNC behaviour in build 20210513.
                         if(int_value == 49) // G49
                             gc_block.modal.tool_offset_mode = ToolLengthOffset_Cancel;
-                        else if(mantissa == 0 && grbl.tool_table.n_tools) // G43
+                        else if(mantissa == 0
+#if !HAAS_MILL_GCODE_ENABLE
+                                && grbl.tool_table.n_tools
+#endif
+                        ) // G43
                             gc_block.modal.tool_offset_mode = ToolLengthOffset_Enable;
                         else if(mantissa == 20 && grbl.tool_table.n_tools) // G43.2
                             gc_block.modal.tool_offset_mode = ToolLengthOffset_ApplyAdditional;
@@ -1687,13 +2352,29 @@ status_code_t gc_execute_block (char *block)
                         word_bit.modal_group.G12 = On;
                         gc_block.modal.g5x_offset.id = (coord_system_id_t)(int_value - 54); // Shift to array indexing.
                         if(int_value == 59 && mantissa > 0) {
+#if HAAS_MILL_GCODE_ENABLE
+                            RETURN(Status_GcodeUnsupportedCommand); // Haas extended WCS use G110-G129 or G154 Pn, not G59.x.
+#else
                             if(N_WorkCoordinateSystems == 9 && (mantissa == 10 || mantissa == 20 || mantissa == 30)) {
                                 gc_block.modal.g5x_offset.id += mantissa / 10;
                                 mantissa = 0;
                             } else
                                 RETURN(Status_GcodeUnsupportedCommand); // [Unsupported G59.x command]
+#endif
                         }
                         break;
+
+#if HAAS_MILL_GCODE_ENABLE
+                    case 110: case 111: case 112:
+                        word_bit.modal_group.G12 = On;
+                        gc_block.modal.g5x_offset.id = (coord_system_id_t)(CoordinateSystem_G59_1 + int_value - 110);
+                        break;
+
+                    case 154:
+                        word_bit.modal_group.G12 = On;
+                        haas_wcs_select = true;
+                        break;
+#endif
 
 #if ENABLE_PATH_BLENDING
                     case 61:
@@ -1800,11 +2481,31 @@ status_code_t gc_execute_block (char *block)
                     continue;
                 }
 
+#if HAAS_MILL_GCODE_ENABLE
+                if(++mcode_count > 1)
+                    RETURN(Status_GcodeModalGroupViolation); // Haas permits one M-code per block.
+#endif
+
                 if(int_value <= 99 && mantissa > 0)
                     RETURN(Status_GcodeCommandValueNotInteger); // [No Mxx.x commands]
 
                 user_mcode = UserMCode_Unsupported;
                 word_bit.modal_group.mask = 0;
+
+#if HAAS_MILL_GCODE_ENABLE
+                switch(int_value) {
+
+                    // Native grblHAL assigns incompatible override, tool, I/O
+                    // and modal-state semantics to these Haas mill M-codes.
+                    case 48: case 49: case 50: case 51: case 53: case 56: case 60:
+                    case 61: case 62: case 63: case 64: case 65: case 66: case 67:
+                    case 68: case 70: case 71: case 72: case 73:
+                        RETURN(Status_GcodeUnsupportedCommand);
+
+                    default:
+                        break;
+                }
+#endif
 
                 switch(int_value) {
 
@@ -1843,6 +2544,10 @@ status_code_t gc_execute_block (char *block)
                                 } else
                                     RETURN(Status_GcodeUnsupportedCommand); // [Unsupported M command]
                             }
+#if HAAS_MILL_GCODE_ENABLE
+                            else
+                                RETURN(Status_GcodeUnsupportedCommand); // Never allow a Haas M06 to become a no-op.
+#endif
                         }
                         break;
 
@@ -1853,13 +2558,19 @@ status_code_t gc_execute_block (char *block)
                         switch(int_value) {
 
                             case 7:
+#if HAAS_MILL_GCODE_ENABLE && !HAAS_MILL_M7_SHOWER_COOLANT_ENABLE
+                                RETURN(Status_GcodeUnsupportedCommand);
+#endif
                                 if(!hal.coolant_cap.mist)
                                     RETURN(Status_GcodeUnsupportedCommand);
                                 gc_block.modal.coolant.mist = On;
                                 break;
 
                             case 8:
-                                // TODO: check driver cap?
+#if HAAS_MILL_GCODE_ENABLE
+                                if(!hal.coolant_cap.flood)
+                                    RETURN(Status_GcodeUnsupportedCommand);
+#endif
                                 gc_block.modal.coolant.flood = On;
                                 break;
 
@@ -1916,26 +2627,56 @@ status_code_t gc_execute_block (char *block)
                         break;
 #endif
 
+#if HAAS_MILL_GCODE_ENABLE
+                    case 97:
+                        if(mantissa != 0 || !macro_file_seekable(hal.stream.file) || grbl.on_macro_return != NULL)
+                            RETURN(Status_GcodeUnsupportedCommand);
+                        word_bit.modal_group.G16 = On;
+                        gc_block.macro_call = MacroCall_Local97;
+                        break;
+#endif
+
                     case 98:
-                        if(mantissa != 0 || grbl.on_macro_execute == NULL)
+#if HAAS_MILL_GCODE_ENABLE && !HAAS_MILL_NATIVE_M98_ENABLE
+                        // The native provider resolves Pnnnn.macro files and
+                        // owns a separate error-unwind stack. Neither behavior
+                        // is Haas-compatible, so require an explicitly audited
+                        // provider before enabling this path.
+                        RETURN(Status_GcodeUnsupportedCommand);
+#else
+                        if(mantissa != 0 || grbl.on_macro_execute == NULL
+#if HAAS_MILL_GCODE_ENABLE
+                           || macro_local_active()
+#endif
+                        )
                             RETURN(Status_GcodeUnsupportedCommand);
                         word_bit.modal_group.G16 = On;
                         gc_block.macro_call = MacroCall_NonModal98;
                         break;
+#endif
 
                     case 99:
+#if HAAS_MILL_GCODE_ENABLE
+                        if(mantissa != 0 || !(macro_local_active() ||
+                                             (hal.stream.file && (grbl.on_macro_return || grbl.on_program_completed))))
+#else
                         if(mantissa != 0 || !(!!hal.stream.file || !!grbl.on_macro_return))
+#endif
                             RETURN(Status_GcodeUnsupportedCommand);
                         word_bit.modal_group.M4 = On;
                         gc_block.modal.program_flow = ProgramFlow_Return;
                         break;
 
                     default:
+#if HAAS_MILL_GCODE_ENABLE && !HAAS_MILL_ALLOW_USER_MCODES
+                        RETURN(Status_GcodeUnsupportedCommand);
+#else
                         if(grbl.user_mcode.check && (user_mcode = grbl.user_mcode.check((user_mcode_t)(mantissa ? int_value * 100 + mantissa : int_value)))) {
                             gc_block.user_mcode = (user_mcode_t)(mantissa ? int_value * 100 + mantissa : int_value);
                             word_bit.modal_group.M10 = On;
                         } else
                             RETURN(Status_GcodeUnsupportedCommand); // [Unsupported M command]
+#endif
                 } // end M-value switch
 
                 // Check for more than one command per modal group violations in the current block
@@ -2026,25 +2767,89 @@ status_code_t gc_execute_block (char *block)
                         break;
 
                     case 'L':
+#if HAAS_MILL_GCODE_ENABLE
+                        if(!isnan(value) && (truncf(value) != value || value_fraction_nonzero))
+                            RETURN(Status_GcodeCommandValueNotInteger);
+#else
                         if (mantissa > 0)
                             RETURN(Status_GcodeCommandValueNotInteger);
+#endif
                         word_bit.parameter.l = On;
+#if HAAS_MILL_GCODE_ENABLE
+                        gc_block.values.l = isnan(value) ? 0xFF : int_value;
+#else
                         gc_block.values.l = isnan(value) ? 0xFF : (uint8_t)int_value;
+#endif
                         break;
 
                     case 'N':
+#if HAAS_MILL_GCODE_ENABLE
+                        if(mantissa > 0)
+                            RETURN(Status_GcodeCommandValueNotInteger);
+                        if(value > MAX_LINE_NUMBER)
+                            RETURN(Status_GcodeInvalidLineNumber);
+#endif
                         word_bit.parameter.n = On;
                         gc_block.values.n = (int32_t)truncf(value);
+#if HAAS_MILL_GCODE_ENABLE
+                        if(state_get() == STATE_CHECK_MODE && macro_file_seekable(hal.stream.file)) {
+                            if(gc_block.values.n < 0)
+                                RETURN(Status_NegativeValue);
+                            if(gc_block.values.n > MAX_LINE_NUMBER)
+                                RETURN(Status_GcodeInvalidLineNumber);
+
+                            m98_macro_t *macro = macro_find_local((line_number_t)gc_block.values.n, hal.stream.file);
+                            bool standalone = block[char_counter] == '\0' && command_words.mask == 0 && gc_block.words.mask == 0
+#if NGC_EXPRESSIONS_ENABLE
+                                              && ngc_param_count == 0
+#endif
+                                              ;
+
+                            // Index every standalone label during the file
+                            // pre-scan so both forward and backward M97 calls
+                            // resolve. Numbered motion blocks remain ordinary
+                            // lines and cannot be used as local targets.
+                            if(standalone) {
+                                if(macro == NULL) {
+                                    if((status = macro_add_local((line_number_t)gc_block.values.n, 0, hal.stream.file)) != Status_OK)
+                                        RETURN(status);
+                                    macro = macro_find_local((line_number_t)gc_block.values.n, hal.stream.file);
+                                }
+
+                                macro->file = hal.stream.file;
+                                size_t pos = vfs_tell(macro->file);
+
+                                if(macro->located && macro->pos != pos)
+                                    RETURN(Status_GcodeValueOutOfRange); // Duplicate local target in the same file.
+
+                                macro->pos = pos;
+                                macro->located = true;
+                                return Status_OK;
+                            } else if(macro)
+                                RETURN(Status_GcodeUnsupportedCommand); // A referenced local target must be a standalone block.
+                        } else if(hal.stream.state.m98_macro_prescan)
+                            RETURN(Status_GcodeUnsupportedCommand);
+#endif
 #if NGC_EXPRESSIONS_ENABLE
                         skip_blocks = gc_state.skip_blocks;
 #endif
                         break;
 
                     case 'O':
+#if HAAS_MILL_GCODE_ENABLE
+                        if(value < 0.0f)
+                            RETURN(Status_NegativeValue);
+                        if(value > 99999.0f)
+                            RETURN(Status_GcodeValueOutOfRange);
+#endif
                         if(mantissa == 0) {
                             m98_macro_t *macro;
 
                             if(hal.stream.state.m98_macro_prescan && (macro = macro_find((macro_id_t)int_value))) {
+#if HAAS_MILL_GCODE_ENABLE
+                                if(!macro_file_seekable(hal.stream.file))
+                                    RETURN(Status_GcodeUnsupportedCommand);
+#endif
                                 macro->file = hal.stream.file;
                                 macro->pos = vfs_tell(macro->file);
                                 return Status_OK;
@@ -2178,6 +2983,34 @@ status_code_t gc_execute_block (char *block)
 
     // Parsing complete!
 
+#if HAAS_MILL_GCODE_ENABLE
+    // G50/G51 are transform commands, not motion commands. Reject either
+    // lexical order when a motion-group command is also present so parser
+    // dispatch order cannot change the meaning of the block.
+    if(command_words.G11 && command_words.G1)
+        RETURN(Status_GcodeUnsupportedCommand);
+
+    // Keep a Haas G10 register write atomic. Only its non-modal group, an
+    // explicit distance mode and an explicit units mode may share the block;
+    // other modal/value words can otherwise mutate parser state before a
+    // persistent table write reports failure.
+    if(gc_block.non_modal_command == NonModal_Settings) {
+        modal_groups_t allowed_groups = { .G0 = On, .G3 = On, .G6 = On };
+        parameter_words_t allowed_words = { .l = On, .n = On, .p = On, .r = On };
+
+        if((command_words.mask & ~allowed_groups.mask) ||
+           (gc_block.words.mask & ~allowed_words.mask) || axis_words.mask)
+            RETURN(Status_GcodeUnsupportedCommand);
+    }
+
+    // Reinterpreting an already-modal canned cycle in another plane requires
+    // rebuilding all cached R/depth/plane coordinates. That interaction is
+    // outside this conservative profile; cancel with G80 first.
+    if(command_words.G2 && gc_block.modal.plane_select != gc_state.modal.plane_select &&
+       gc_state.modal.canned_cycle_active && gc_block.modal.canned_cycle_active)
+        RETURN(Status_GcodeUnsupportedCommand);
+#endif
+
 
   /* -------------------------------------------------------------------------------------
      STEP 3: Error-check all commands and values passed in this block. This step ensures all of
@@ -2238,6 +3071,20 @@ status_code_t gc_execute_block (char *block)
     if(grbl.on_line_number_assigned)
         gc_block.values.n = (int32_t)grbl.on_line_number_assigned((line_number_t)gc_block.values.n);
 
+#if HAAS_MILL_GCODE_ENABLE
+    // A numeric O word on an otherwise empty block is a Haas program header.
+    // Native expression flow-control forms were rejected before word parsing.
+    if(gc_block.words.o && command_words.mask == 0) {
+        parameter_words_t header_words = { .n = On, .o = On };
+
+        if((gc_block.words.mask & ~header_words.mask) == 0) {
+            if(gc_block.values.o > 99999)
+                RETURN(Status_GcodeValueOutOfRange);
+            gc_block.words.o = Off;
+        }
+    }
+#endif
+
     if(command_words.G16) {
 
         if(gc_block.macro_call
@@ -2247,8 +3094,26 @@ status_code_t gc_execute_block (char *block)
         ) {
             if(!gc_block.words.p)
                 RETURN(Status_GcodeValueWordMissing); // [P word missing]
+
+#if HAAS_MILL_GCODE_ENABLE
+            if(gc_block.macro_call == MacroCall_Local97) {
+                if(!isintf(gc_block.values.p))
+                    RETURN(Status_GcodeCommandValueNotInteger);
+                if(gc_block.values.p <= 0.0f || gc_block.values.p > MAX_LINE_NUMBER)
+                    RETURN(Status_GcodeValueOutOfRange);
+            } else {
+                if(!isintf(gc_block.values.p))
+                    RETURN(Status_GcodeCommandValueNotInteger);
+                if(gc_block.values.p <= 0.0f || gc_block.values.p > UINT16_MAX)
+                    RETURN(Status_GcodeValueOutOfRange);
+            }
+
+            if(gc_block.words.l && (gc_block.values.l == 0 || gc_block.values.l > 99))
+                RETURN(Status_GcodeValueOutOfRange);
+#else
             if(gc_block.values.p > 65535.0f)
                 RETURN(Status_GcodeValueOutOfRange); // [P word out of range]
+#endif
 
             if(!gc_block.words.l || gc_block.values.l == 0)
                 gc_block.values.l = 1;
@@ -2298,6 +3163,29 @@ status_code_t gc_execute_block (char *block)
 #endif // NGC_PARAMETERS_ENABLE
     } else
         gc_block.words.m = Off;
+
+#if HAAS_MILL_GCODE_ENABLE
+    if(haas_wcs_select) {
+        if(!gc_block.words.p)
+            RETURN(Status_GcodeValueWordMissing);
+        if(!isintf(gc_block.values.p))
+            RETURN(Status_GcodeCommandValueNotInteger);
+        if(gc_block.values.p < 1.0f || gc_block.values.p > 3.0f)
+            RETURN(Status_GcodeUnsupportedCoordSys);
+
+        gc_block.modal.g5x_offset.id = (coord_system_id_t)(CoordinateSystem_G59_1 + (uint_fast8_t)gc_block.values.p - 1);
+        gc_block.words.p = Off;
+    }
+
+    if(gc_block.non_modal_command == NonModal_HaasLookAhead) {
+        // The grblHAL interpreter is already sequential. Disabling a Haas
+        // look-ahead limit is therefore exact; positive limits would also
+        // need planner-buffer semantics and are rejected.
+        if(gc_block.words.p && (!isintf(gc_block.values.p) || gc_block.values.p != 0.0f))
+            RETURN(Status_GcodeUnsupportedCommand);
+        gc_block.words.p = Off;
+    }
+#endif
 
     // Determine implicit axis command conditions. Axis words have been passed, but no explicit axis
     // command has been sent. If so, set axis command to current motion mode.
@@ -2363,7 +3251,8 @@ status_code_t gc_execute_block (char *block)
         if(gc_block.values.t < 0.0f)
             RETURN(Status_NegativeValue); // [Word value cannot be negative]
 
-        if(grbl.tool_table.n_tools ? (grbl.tool_table.get_tool((tool_id_t)gc_block.values.t)->data == NULL) : (gc_block.values.t > MAX_TOOL_NUMBER))
+        if((double)gc_block.values.t > (double)MAX_TOOL_NUMBER ||
+           (grbl.tool_table.n_tools && grbl.tool_table.get_tool((tool_id_t)gc_block.values.t)->data == NULL))
             RETURN(Status_GcodeIllegalToolTableEntry);
     }
 
@@ -2374,6 +3263,11 @@ status_code_t gc_execute_block (char *block)
 
         if(gc_block.values.h < 0.0f)
             RETURN(Status_NegativeValue); // [Word value cannot be negative]
+
+#if HAAS_MILL_GCODE_ENABLE
+        if((double)gc_block.values.h > (double)MAX_TOOL_NUMBER)
+            RETURN(Status_GcodeIllegalToolTableEntry);
+#endif
     }
 
     // [1. Comments ]: MSG's may be supported by driver layer. Comment handling performed by protocol.
@@ -2617,7 +3511,11 @@ status_code_t gc_execute_block (char *block)
     // [6. Change tool ]:
     if(command_words.M6 && gc_block.tool_action == ToolAction_Change) {
         if((tool_id_t)gc_block.values.t == gc_state.tool->tool_id)
+#if HAAS_MILL_GCODE_ENABLE
+            ; // A same-tool M06 still has Haas spindle/coolant stop side effects.
+#else
             command_words.M6 = Off; // Tool already in spindle, ignore.
+#endif
 #if CUTTER_COMP_ENABLE
         else if(gc_state.modal.cutter_comp.side)
             RETURN(Status_CutterCompConflict);
@@ -2626,6 +3524,11 @@ status_code_t gc_execute_block (char *block)
 
     // [7. Spindle control ]:
     if(command_words.M7) {
+#if HAAS_MILL_GCODE_ENABLE
+        if(gc_block.spindle_modal.state.on &&
+           (spindle_get_count() == 0 || (sspindle && sspindle->hal->type == SpindleType_Null)))
+            RETURN(Status_GcodeUnsupportedCommand); // Never accept spindle-on with no physical spindle.
+#endif
         if(gc_block.spindle_modal.state.ccw) {
             // Check if spindle(s) support reversing direction
 #if N_SYS_SPINDLE > 1
@@ -2723,6 +3626,11 @@ status_code_t gc_execute_block (char *block)
             RETURN(Status_GcodeValueWordMissing); // [P word missing]
         if(gc_block.values.p < 0.0f)
             RETURN(Status_NegativeValue);
+#if HAAS_MILL_GCODE_ENABLE
+        // Haas distinguishes P10 (10 ms) from P10. (10 seconds).
+        if(p_is_literal && !p_has_decimal)
+            gc_block.values.p /= 1000.0f;
+#endif
         gc_block.words.p = Off;
     }
 
@@ -2764,6 +3672,52 @@ status_code_t gc_execute_block (char *block)
             RETURN(Status_CutterCompConflict);
 #endif
 
+#if HAAS_MILL_GCODE_ENABLE
+        if(gc_block.modal.scaling_active) {
+            // Haas G51 uses P as the uniform scale factor. The native IJK
+            // extension and setting-derived omitted P value are not part of
+            // the supported profile.
+            if(!gc_block.words.p)
+                RETURN(Status_GcodeValueWordMissing);
+            if(gc_block.values.p <= 0.0f)
+                RETURN(Status_NonPositiveValue);
+            if(gc_block.values.p < 0.001f || gc_block.values.p > 999.999f)
+                RETURN(Status_GcodeValueOutOfRange);
+            if(ijk_words.mask)
+                RETURN(Status_GcodeUnsupportedCommand);
+            if(axis_words.mask & ~(X_AXIS_BIT|Y_AXIS_BIT|Z_AXIS_BIT))
+                RETURN(Status_GcodeUnsupportedCommand);
+            if(command_words.G8 || command_words.G12 || gc_block.non_modal_command != NonModal_NoAction)
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            idx = N_AXIS;
+            do {
+                if(bit_istrue(axis_words.mask, bit(--idx)))
+                    pending_scale_factor.xyz[idx] = gc_block.values.xyz[idx];
+                else
+                    pending_scale_factor.xyz[idx] = gc_state.position[idx] - gc_get_offset(idx, false);
+            } while(idx);
+
+            idx = 3;
+            do {
+                pending_scale_factor.ijk[--idx] = gc_block.values.p;
+            } while(idx);
+
+            gc_block.modal.scaling_active = gc_block.values.p != 1.0f;
+            gc_block.words.mask &= ~axis_words_mask.mask;
+            gc_block.words.p = Off;
+        } else {
+            if(axis_words.mask || ijk_words.mask || gc_block.words.p)
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            idx = N_AXIS;
+            do {
+                pending_scale_factor.ijk[--idx] = 1.0f;
+            } while(idx);
+        }
+
+        scaling_change_pending = true;
+#else
         if(gc_block.modal.scaling_active) {
 
             bool report_scaling = false;
@@ -2829,22 +3783,42 @@ status_code_t gc_execute_block (char *block)
 
         } else
             set_scaling(1.0f);
+#endif // !HAAS_MILL_GCODE_ENABLE
     }
 
     // Scale axis words if scaling active
+#if HAAS_MILL_GCODE_ENABLE
+    const scale_factor_t *active_scale_factor = scaling_change_pending ? &pending_scale_factor : &scale_factor;
+    if(gc_block.modal.scaling_active) {
+        if((axis_words.mask & ~(X_AXIS_BIT|Y_AXIS_BIT|Z_AXIS_BIT)) || gc_block.modal.canned_cycle_active)
+            RETURN(Status_GcodeUnsupportedCommand);
+#else
     if(gc_state.modal.scaling_active) {
+#endif
         idx = N_AXIS;
         do {
             if(bit_istrue(axis_words.mask, bit(--idx))) {
                 if(gc_block.modal.distance_incremental)
+#if HAAS_MILL_GCODE_ENABLE
+                     gc_block.values.xyz[idx] *= active_scale_factor->ijk[idx];
+#else
                      gc_block.values.xyz[idx] *= scale_factor.ijk[idx];
+#endif
                 else
+#if HAAS_MILL_GCODE_ENABLE
+                     gc_block.values.xyz[idx] = (gc_block.values.xyz[idx] - active_scale_factor->xyz[idx]) * active_scale_factor->ijk[idx] + active_scale_factor->xyz[idx];
+#else
                      gc_block.values.xyz[idx] = (gc_block.values.xyz[idx] - scale_factor.xyz[idx]) * scale_factor.ijk[idx] + scale_factor.xyz[idx];
+#endif
 #if LATHE_UVW_OPTION
   #if N_AXIS > 3
                 if(idx <= Z_AXIS)
   #endif
+#if HAAS_MILL_GCODE_ENABLE
+                gc_block.values.uvw[idx] *= active_scale_factor->ijk[idx];
+#else
                 gc_block.values.uvw[idx] *= scale_factor.ijk[idx];
+#endif
 #endif
             }
         } while(idx);
@@ -2859,10 +3833,48 @@ status_code_t gc_execute_block (char *block)
 
     // [13. Cutter radius compensation ]: G41/42 SUPPORTED XY ONLY.
 
-    // A standalone G40 is modal-only. Drain queued compensation only when the block also carries motion.
-
     if(command_words.G7) {
 
+#if HAAS_MILL_GCODE_ENABLE
+        if(gc_block.modal.cutter_comp.side) {
+            if(!gc_block.words.d)
+                RETURN(Status_GcodeValueWordMissing); // Haas G41/G42 always select an explicit D register.
+            if(!isfinite(gc_block.values.d) || d_fraction_nonzero || truncf(gc_block.values.d) != gc_block.values.d)
+                RETURN(Status_GcodeCommandValueNotInteger);
+            if(gc_block.values.d < 0.0f)
+                RETURN(Status_NegativeValue);
+            if((double)gc_block.values.d > (double)MAX_TOOL_NUMBER)
+                RETURN(Status_GcodeIllegalToolTableEntry);
+
+            tool_id_t d_register = (tool_id_t)gc_block.values.d;
+
+            if(d_register == 0) {
+                // D00 is the Haas cancellation form. It must never fall back
+                // to the current tool as native grblHAL historically did.
+                gc_block.modal.cutter_comp.side = CComp_Off;
+            } else {
+                if(gc_state.modal.cutter_comp.side)
+                    RETURN(Status_GcodeCutterCompActive);
+                if(grbl.tool_table.n_tools == 0 || grbl.tool_table.get_tool == NULL)
+                    RETURN(Status_GcodeUnsupportedCommand);
+
+                tool_table_entry_t *entry = grbl.tool_table.get_tool(d_register);
+                if(entry == NULL || entry->data == NULL || entry->data->tool_id != d_register)
+                    RETURN(Status_GcodeIllegalToolTableEntry);
+
+                gc_block.modal.cutter_comp.radius =
+                    haas_tool_register_radius(d_register, entry->data->radius);
+                if(!isfinite(gc_block.modal.cutter_comp.radius) || gc_block.modal.cutter_comp.radius == 0.0f)
+                    RETURN(Status_CutterCompInvalid);
+
+                ccomp_turning_on = true;
+            }
+
+            gc_block.words.d = Off;
+        }
+
+        ccomp_turning_off = gc_state.modal.cutter_comp.side && !gc_block.modal.cutter_comp.side;
+#else
         if(gc_block.modal.cutter_comp.side && gc_state.modal.cutter_comp.side)
             RETURN(Status_GcodeCutterCompActive);
 
@@ -2923,7 +3935,42 @@ status_code_t gc_execute_block (char *block)
         }
 
         gc_state.ccomp_off = gc_state.modal.cutter_comp.side && !gc_block.modal.cutter_comp.side;
+#endif
     }
+
+#if HAAS_MILL_GCODE_ENABLE
+    // The geometry engine buffers one source move. Until ordered side-effect
+    // markers exist, accept only a continuous G17/G94 XY contour and its
+    // G01 lead-in/lead-out. This keeps spindle, coolant, offsets and modal
+    // changes from overtaking a delayed compensated segment.
+    if(gc_state.modal.cutter_comp.side || ccomp_turning_on || ccomp_turning_off) {
+        modal_groups_t allowed_groups = { .G1 = On, .G7 = On };
+        parameter_words_t allowed_words = { .f = On, .i = On, .j = On, .n = On, .r = On, .x = On, .y = On };
+
+        if(sys.flags.single_block || hal.stream.state.m98_macro_prescan ||
+           (hal.stream.file && haas_file_m97_seen))
+            RETURN(Status_CutterCompConflict);
+        if(gc_block.modal.plane_select != PlaneSelect_XY)
+            RETURN(Status_GcodeIllegalPlane);
+        if(gc_block.modal.feed_mode != FeedMode_UnitsPerMin || gc_block.modal.scaling_active ||
+           gc_block.modal.canned_cycle_active)
+            RETURN(Status_CutterCompConflict);
+        if(mcode_count || (command_words.mask & ~allowed_groups.mask) ||
+           (gc_block.words.mask & ~allowed_words.mask) ||
+           bit_istrue(axis_words.mask, bit(Z_AXIS)))
+            RETURN(Status_CutterCompConflict);
+        if(axis_command != AxisCommand_MotionMode ||
+           !(gc_block.modal.motion == MotionMode_Linear ||
+             gc_block.modal.motion == MotionMode_CwArc ||
+             gc_block.modal.motion == MotionMode_CcwArc) ||
+           bit_isfalse(axis_words.mask, bit(X_AXIS) | bit(Y_AXIS)))
+            RETURN(Status_CutterCompConflict);
+        if((ccomp_turning_on || ccomp_turning_off) && gc_block.modal.motion != MotionMode_Linear)
+            RETURN(Status_CutterCompConflict);
+        if((gc_block.modal.motion == MotionMode_CwArc || gc_block.modal.motion == MotionMode_CcwArc) && gc_block.words.p)
+            RETURN(Status_CutterCompConflict); // Multi-turn/full-circle arcs are outside the bounded engine subset.
+    }
+#endif
 
 #endif
 
@@ -2931,6 +3978,11 @@ status_code_t gc_execute_block (char *block)
     // [G43.1 Errors]: Motion command in same line.
     // [G43.2 Errors]: Tool number not in the tool table,
     if (command_words.G8) { // Indicates called in block.
+
+#if HAAS_MILL_GCODE_ENABLE
+        if(gc_block.modal.tool_offset_mode == ToolLengthOffset_Cancel)
+            memset(pending_tool_length_offset.values, 0, sizeof(pending_tool_length_offset.values));
+#endif
 
 #if TOOL_LENGTH_OFFSET_AXIS >= 0
         // NOTE: Although not explicitly stated so, G43.1 should be applied to only one valid
@@ -2950,12 +4002,36 @@ status_code_t gc_execute_block (char *block)
                 break;
 
             case ToolLengthOffset_Enable:
+#if HAAS_MILL_GCODE_ENABLE
+                if(!gc_block.words.h)
+                    RETURN(Status_GcodeValueWordMissing); // Haas G43 requires an explicit H; H00 is the cancel form.
+
+                // Haas H00 cancels length compensation. Do not rewrite it to
+                // the current T value as the native dialect does.
+                if(gc_block.values.h == 0.0f) {
+                    gc_block.modal.tool_offset_mode = ToolLengthOffset_Cancel;
+                    memset(pending_tool_length_offset.values, 0, sizeof(pending_tool_length_offset.values));
+                    gc_block.words.h = Off;
+                    break;
+                }
+#endif
                 if(grbl.tool_table.n_tools) {
                     if(gc_block.words.h) {
                         if(gc_block.values.h == 0.0f && !settings.macro_atc_flags.random_toolchanger)
                             gc_block.values.h = gc_block.values.t; // !! no tool clear offset
-                        if(!grbl.tool_table.get_tool((tool_id_t)gc_block.values.h)->data)
+                        tool_data_t *tool_data = grbl.tool_table.get_tool((tool_id_t)gc_block.values.h)->data;
+                        if(!tool_data)
                             RETURN(Status_GcodeIllegalToolTableEntry);
+#if HAAS_MILL_GCODE_ENABLE
+                        for(uint_fast8_t axis = 0; axis < N_AXIS; axis++) {
+                            if(axis != Z_AXIS && tool_data->offset.values[axis] != 0.0f)
+                                RETURN(Status_GcodeUnsupportedCommand); // G43 is Z-only; vector compensation belongs to G143.
+                            pending_tool_length_offset.values[axis] = axis == Z_AXIS
+                                                                      ? haas_tool_register_length((tool_id_t)gc_block.values.h,
+                                                                                                  tool_data->offset.values[axis])
+                                                                      : 0.0f;
+                        }
+#endif
                         gc_block.words.h = Off;
                     } else if(!command_words.M6)
                         gc_block.values.h = gc_block.words.t ? gc_block.values.t : (float)gc_state.tool->tool_id;
@@ -3022,6 +4098,100 @@ status_code_t gc_execute_block (char *block)
 
         case NonModal_Settings:;
 
+#if HAAS_MILL_GCODE_ENABLE
+            // Haas mill tool-register subset: L10 programs H length geometry
+            // and L12 programs D diameter geometry. The core table stores D
+            // internally as a signed radius. Separate L11/L13 wear columns
+            // require a future table/NVS ABI and remain fail closed.
+            if(gc_block.words.l && !(gc_block.values.l == 10 || gc_block.values.l == 12))
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            if(!gc_block.words.l || !gc_block.words.p || !gc_block.words.r)
+                RETURN(Status_GcodeValueWordMissing);
+
+            if(axis_words.mask)
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            if(!isfinite(gc_block.values.p) || p_fraction_nonzero || truncf(gc_block.values.p) != gc_block.values.p)
+                RETURN(Status_GcodeCommandValueNotInteger);
+            if(gc_block.values.p < 0.0f)
+                RETURN(Status_NegativeValue);
+            if(gc_block.values.p == 0.0f || (double)gc_block.values.p > (double)MAX_TOOL_NUMBER)
+                RETURN(Status_GcodeIllegalToolTableEntry);
+
+            // A linear label scan cannot reproduce M97 call order or L
+            // repeats, so it cannot predict when a local-subprogram write
+            // becomes visible. Register writes in the scanned tail fail
+            // closed; keep them in the main program before its M97 calls.
+            if(hal.stream.state.m98_macro_prescan)
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            // The preflight indexes M97 targets but does not execute their
+            // bodies. Keep every main-program register write before the first
+            // local call so a following G43 observes the same value in check
+            // and live passes.
+            if(hal.stream.file && haas_file_m97_seen)
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            // Spell out both modes on every write so CHECK/prescan cannot
+            // inherit a different interpretation from an unrelated block.
+            if(!command_words.G3 || !command_words.G6)
+                RETURN(Status_GcodeValueWordMissing);
+
+            // The applied H state caches only the offset value, not its
+            // register number. D is independent from H, but neither table
+            // class may be edited while its own compensation is active.
+            if(gc_block.values.l == 10 && gc_state.modal.tool_offset_mode != ToolLengthOffset_Cancel)
+                RETURN(Status_GCodeToolError);
+            if(gc_block.values.l == 12) {
+#if CUTTER_COMP_ENABLE
+                if(gc_state.modal.cutter_comp.side != CComp_Off)
+                    RETURN(Status_CutterCompConflict);
+#else
+                RETURN(Status_GcodeUnsupportedCommand);
+#endif
+            }
+
+            if(grbl.tool_table.n_tools == 0 || grbl.tool_table.get_tool == NULL ||
+               grbl.tool_table.get_tool_by_idx == NULL || grbl.tool_table.set_tool == NULL ||
+               grbl.tool_table.clear == NULL)
+                RETURN(Status_GcodeUnsupportedCommand);
+
+            tool_id_t tool_register = (tool_id_t)gc_block.values.p;
+            tool_table_entry_t *tool_entry = grbl.tool_table.get_tool(tool_register);
+
+            if(tool_entry == NULL || tool_entry->data == NULL || tool_entry->data->tool_id != tool_register)
+                RETURN(Status_GcodeIllegalToolTableEntry);
+
+            pending_tool_register = *tool_entry->data;
+            if(state_get() == STATE_CHECK_MODE || hal.stream.state.m98_macro_prescan) {
+                tool_data_t shadow;
+                if(haas_tool_register_shadow_get(tool_register, &shadow))
+                    pending_tool_register = shadow;
+            }
+
+            float register_value = gc_block.modal.units_imperial ? gc_block.values.r * MM_PER_INCH : gc_block.values.r;
+            if(gc_block.values.l == 12)
+                register_value *= 0.5f; // Haas R is diameter; grblHAL stores signed radius.
+
+            if(!isfinite(register_value))
+                RETURN(Status_GcodeValueOutOfRange);
+
+            float *destination = gc_block.values.l == 10
+                                   ? &pending_tool_register.offset.values[Z_AXIS]
+                                   : &pending_tool_register.radius;
+
+            if(gc_block.modal.distance_incremental)
+                *destination += register_value;
+            else
+                *destination = register_value;
+
+            if(!isfinite(*destination))
+                RETURN(Status_GcodeValueOutOfRange);
+
+            tool_register_write_pending = true;
+            gc_block.words.l = gc_block.words.p = gc_block.words.r = Off;
+#else
             // [G10 Errors]: L missing and is not 2 or 20. P word missing. (Negative P value done.)
             // [G10 L2 Errors]: R word NOT SUPPORTED. P value not 0 to N_WorkCoordinateSystems (max 9). Axis words missing.
             // [G10 L20 Errors]: P must be 0 to N_WorkCoordinateSystems (max 9). Axis words missing.
@@ -3178,6 +4348,7 @@ status_code_t gc_execute_block (char *block)
                     RETURN(Status_GcodeUnsupportedCommand); // [Unsupported L]
             }
             gc_block.words.l = gc_block.words.p = Off;
+#endif
             break;
 
         case NonModal_SetCoordinateOffset:
@@ -3200,6 +4371,43 @@ status_code_t gc_execute_block (char *block)
             
 #if ENABLE_ACCELERATION_PROFILES
         case NonModal_SetAccelerationProfile:
+#if HAAS_MILL_GCODE_ENABLE
+        {
+            bool has_profile = gc_block.words.p;
+            bool has_tolerance = gc_block.words.e;
+
+            if(gc_block.words.p) {
+                if(!isintf(gc_block.values.p))
+                    RETURN(Status_GcodeCommandValueNotInteger);
+                if(gc_block.values.p < 1.0f || gc_block.values.p > 3.0f)
+                    RETURN(Status_GcodeValueOutOfRange);
+
+                gc_block.modal.acceleration_factor = gc_get_accel_factor((uint8_t)gc_block.values.p);
+                gc_block.words.p = Off;
+            }
+
+            if(gc_block.words.e) {
+                if(gc_block.values.e < 0.0f)
+                    RETURN(Status_NegativeValue);
+
+                float tolerance = gc_block.values.e * (gc_block.modal.units_imperial ? MM_PER_INCH : 1.0f);
+
+                // This is a conservative analogue, not the proprietary Haas
+                // HSM planner. E may tighten the configured junction
+                // deviation but may never make corners less safe.
+                if(tolerance > settings.junction_deviation)
+                    RETURN(Status_GcodeValueOutOfRange);
+
+                gc_block.modal.junction_deviation = tolerance;
+                gc_block.words.e = Off;
+            }
+
+            if(!(has_profile || has_tolerance)) {
+                gc_block.modal.acceleration_factor = gc_get_accel_factor(0);
+                gc_block.modal.junction_deviation = -1.0f;
+            }
+        }
+#else
             if(gc_block.words.e)
                 RETURN(Status_GcodeUnsupportedCommand);
 
@@ -3208,6 +4416,7 @@ status_code_t gc_execute_block (char *block)
 
             gc_state.modal.acceleration_factor = gc_get_accel_factor(gc_block.words.p ? (uint8_t)gc_block.values.p - 1 : 0);
             gc_block.words.p = Off;
+#endif
             break;
 #endif
         default:
@@ -3229,8 +4438,18 @@ status_code_t gc_execute_block (char *block)
                         memcpy(&pos, gc_state.position, sizeof(point_3d_t));
                         idx_0 = ffs(r_axes.mask) - 1;
                         idx_1 = ffs((r_axes.mask ^ r_around.mask) & r_around.mask) - 1;
-                        pos.values[idx_0] -= (gc_state.g92_offset.coord.values[idx_0] + gc_state.modal.tool_length_offset[idx_0]);
-                        pos.values[idx_1] -= (gc_state.g92_offset.coord.values[idx_1] + gc_state.modal.tool_length_offset[idx_1]);
+                        pos.values[idx_0] -= (gc_state.g92_offset.coord.values[idx_0] +
+#if HAAS_MILL_GCODE_ENABLE
+                                              pending_tool_length_offset.values[idx_0]);
+#else
+                                              gc_state.modal.tool_length_offset[idx_0]);
+#endif
+                        pos.values[idx_1] -= (gc_state.g92_offset.coord.values[idx_1] +
+#if HAAS_MILL_GCODE_ENABLE
+                                              pending_tool_length_offset.values[idx_1]);
+#else
+                                              gc_state.modal.tool_length_offset[idx_1]);
+#endif
                         rotate((coord_data_t *)&pos, plane, -gc_block.modal.g5x_offset.data.rotation);
                         gc_block.values.xyz[idx_1] = pos.values[idx_1] - gc_block.modal.g5x_offset.data.coord.values[idx_1];
                         axis_words.mask |= r_around.mask;
@@ -3271,10 +4490,21 @@ status_code_t gc_execute_block (char *block)
                         else {  // Absolute mode
 #ifdef ROTATION_ENABLE
                             if(r_axes.mask && (idx == idx_0 || idx == idx_1))
-                                gc_block.values.xyz[idx] += gc_state.g92_offset.coord.values[idx] + gc_state.modal.tool_length_offset[idx];
+                                gc_block.values.xyz[idx] += gc_state.g92_offset.coord.values[idx] +
+#if HAAS_MILL_GCODE_ENABLE
+                                                            pending_tool_length_offset.values[idx];
+#else
+                                                            gc_state.modal.tool_length_offset[idx];
+#endif
                             else
 #endif
+#if HAAS_MILL_GCODE_ENABLE
+                                gc_block.values.xyz[idx] += gc_block.modal.g5x_offset.data.coord.values[idx] +
+                                                            gc_state.g92_offset.coord.values[idx] +
+                                                            pending_tool_length_offset.values[idx];
+#else
                                 gc_block.values.xyz[idx] += gc_get_block_offset(&gc_block, idx);
+#endif
                         }
                     }
                 } while(idx);
@@ -3290,6 +4520,21 @@ status_code_t gc_execute_block (char *block)
 #if CUTTER_COMP_ENABLE
                     if(gc_block.modal.cutter_comp.side)
                         RETURN(Status_CutterCompConflict);
+#endif
+#if HAAS_MILL_GCODE_ENABLE
+                    if(gc_block.non_modal_command == NonModal_GoHome_0) {
+                        axes_signals_t home_axes = { axis_words.mask ? axis_words.mask : AXES_BITMASK };
+
+                        if(state_get() != STATE_CHECK_MODE && (sys.homed.mask & home_axes.mask) != home_axes.mask)
+                            RETURN(Status_HomingRequired);
+
+                        // Map Haas machine zero to grblHAL's post-homing
+                        // reference. Literal coordinate zero can be beyond
+                        // the safe pull-off point and retrigger a home switch.
+                        // Never use the programmable native Grbl G28.1 point.
+                        memset(&coord_system.data, 0, sizeof(coord_system.data));
+                        memcpy(coord_system.data.coord.values, sys.home_position, sizeof(coord_data_t));
+                    } else
 #endif
                     if(!settings_read_coord_data(gc_block.non_modal_command == NonModal_GoHome_0 ? CoordinateSystem_G28 : CoordinateSystem_G30, &coord_system.data))
                         RETURN(Status_SettingReadFail);
@@ -3318,6 +4563,12 @@ status_code_t gc_execute_block (char *block)
                 case NonModal_AbsoluteOverride:
                     // [G53 Errors]: G0 and G1 are not active. Cutter compensation is enabled.
                     // NOTE: All explicit axis word commands are in this modal group. So no implicit check necessary.
+#if HAAS_MILL_GCODE_ENABLE
+                    if(gc_block.modal.scaling_active)
+                        RETURN(Status_GcodeUnsupportedCommand); // Do not mix work-coordinate G51 scaling with machine coordinates.
+                    if(state_get() != STATE_CHECK_MODE && (sys.homed.mask & axis_words.mask) != axis_words.mask)
+                        RETURN(Status_HomingRequired);
+#endif
 #if CUTTER_COMP_ENABLE
                     if(gc_block.modal.cutter_comp.side)
                         RETURN(Status_CutterCompConflict);
@@ -3358,6 +4609,21 @@ status_code_t gc_execute_block (char *block)
         // the value must be positive. In inverse time mode, a positive value must be passed with each block.
         } else {
 #if CUTTER_COMP_ENABLE
+#if HAAS_MILL_GCODE_ENABLE
+            if(ccomp_turning_on || ccomp_turning_off) {
+                float dx = gc_block.values.xyz[X_AXIS] - gc_state.position[X_AXIS];
+                float dy = gc_block.values.xyz[Y_AXIS] - gc_state.position[Y_AXIS];
+                float required_radius = fabsf(ccomp_turning_on
+                                               ? gc_block.modal.cutter_comp.radius
+                                               : gc_state.modal.cutter_comp.radius);
+
+                // Haas permits a lead exactly equal to the effective radius.
+                // Validate here so an invalid activation block is rejected
+                // immediately, before the buffered engine sees a later line.
+                if(hypot_f(dx, dy) + 0.000001f < required_radius)
+                    RETURN(Status_CutterCompInvalid);
+            }
+#else
             if(gc_state.ccomp_off) {
 
                 if(!(gc_block.modal.motion == MotionMode_Linear || gc_block.modal.motion == MotionMode_Seek))
@@ -3369,6 +4635,7 @@ status_code_t gc_execute_block (char *block)
 
                 gc_state.ccomp_off = false;
             }
+#endif
 #endif
             if(!gc_block.modal.canned_cycle_active)
                 gc_block.modal.retract_mode = CCRetractMode_Previous;
@@ -3486,12 +4753,20 @@ status_code_t gc_execute_block (char *block)
 
             if(gc_block.modal.canned_cycle_active) {
 
+#if HAAS_MILL_GCODE_ENABLE
+                // Haas mill drilling cycles are Z-axis cycles. Native grblHAL
+                // can rotate canned cycles into G18/G19; accepting that here
+                // would turn the same Haas block into motion along Y or X.
+                if(gc_block.modal.plane_select != PlaneSelect_XY)
+                    RETURN(Status_GcodeIllegalPlane);
+#endif
+
                 if(gc_parser_flags.canned_cycle_change) {
 #if CUTTER_COMP_ENABLE
                     if(gc_block.modal.cutter_comp.side)
                         RETURN(Status_CutterCompConflict);
 #endif
-                    if(gc_state.modal.feed_mode == FeedMode_InverseTime)
+                    if(gc_block.modal.feed_mode == FeedMode_InverseTime)
                         RETURN(Status_InvalidStatement);
 
                     if(!gc_block.words.r)
@@ -3500,11 +4775,19 @@ status_code_t gc_execute_block (char *block)
                     if(!(axis_words.mask & bit(plane.axis_linear)))
                         RETURN(Status_GcodeValueWordMissing);
 
+#if HAAS_MILL_GCODE_ENABLE
+                    pending_canned.dwell = 0.0f;
+                    pending_canned.xyz[plane.axis_0] = 0.0f;
+                    pending_canned.xyz[plane.axis_1] = 0.0f;
+                    pending_canned.rapid_retract = On;
+                    pending_canned.spindle_off = Off;
+#else
                     gc_state.canned.dwell = 0.0f;
                     gc_state.canned.xyz[plane.axis_0] = 0.0f;
                     gc_state.canned.xyz[plane.axis_1] = 0.0f;
                     gc_state.canned.rapid_retract = On;
                     gc_state.canned.spindle_off = Off;
+#endif
                 }
 #if N_AXIS > 3
                 if(axis_words.mask & settings.steppers.is_rotary.mask)
@@ -3517,23 +4800,40 @@ status_code_t gc_execute_block (char *block)
                     RETURN(Status_NonPositiveValue); // [L <= 0]
 
                 if(gc_block.words.r)
-                    gc_state.canned.retract_position = gc_block.values.r * (gc_block.modal.units_imperial ? MM_PER_INCH : 1.0f) +
-                                                        (gc_block.modal.distance_incremental
-                                                          ? gc_state.position[plane.axis_linear]
-                                                          : gc_get_block_offset(&gc_block, plane.axis_linear));
+#if HAAS_MILL_GCODE_ENABLE
+                    pending_canned.retract_position =
+#else
+                    gc_state.canned.retract_position =
+#endif
+                        gc_block.values.r * (gc_block.modal.units_imperial ? MM_PER_INCH : 1.0f) +
+                        (gc_block.modal.distance_incremental
+                          ? gc_state.position[plane.axis_linear]
+                          : gc_get_block_offset(&gc_block, plane.axis_linear));
 
                 idx = N_AXIS;
                 do {
                     if(bit_istrue(axis_words.mask, bit(--idx))) {
+ #if HAAS_MILL_GCODE_ENABLE
+                        pending_canned.xyz[idx] = gc_block.values.xyz[idx];
+                        if(idx != plane.axis_linear)
+                            pending_canned.xyz[idx] -= gc_state.position[idx];
+                        else if(gc_block.modal.distance_incremental)
+                            pending_canned.xyz[idx] = pending_canned.retract_position + (pending_canned.xyz[idx] - gc_state.position[idx]);
+#else
                         gc_state.canned.xyz[idx] = gc_block.values.xyz[idx];
                         if(idx != plane.axis_linear)
                             gc_state.canned.xyz[idx] -= gc_state.position[idx];
                         else if(gc_block.modal.distance_incremental)
                             gc_state.canned.xyz[idx] = gc_state.canned.retract_position + (gc_state.canned.xyz[idx] - gc_state.position[idx]);
+#endif
                     }
                 } while(idx);
 
+#if HAAS_MILL_GCODE_ENABLE
+                if(pending_canned.retract_position < pending_canned.xyz[plane.axis_linear])
+#else
                 if(gc_state.canned.retract_position < gc_state.canned.xyz[plane.axis_linear])
+#endif
                     RETURN(Status_GcodeInvalidRetractPosition);
 
                 gc_block.words.r = gc_block.words.l = Off; // Remove single-meaning value words.
@@ -3542,8 +4842,13 @@ status_code_t gc_execute_block (char *block)
 
                     case MotionMode_CannedCycle86:
                     case MotionMode_CannedCycle89:
+#if HAAS_MILL_GCODE_ENABLE
+                        pending_canned.spindle_off = gc_block.modal.motion == MotionMode_CannedCycle86;
+                        pending_canned.rapid_retract = gc_block.modal.motion == MotionMode_CannedCycle86;
+#else
                         gc_state.canned.spindle_off = gc_block.modal.motion == MotionMode_CannedCycle86;
                         gc_state.canned.rapid_retract = gc_block.modal.motion == MotionMode_CannedCycle86;
+#endif
                         // no break
 
                     case MotionMode_CannedCycle82:
@@ -3551,12 +4856,25 @@ status_code_t gc_execute_block (char *block)
                         if(gc_block.modal.motion == MotionMode_CannedCycle84) {
                             if(!sspindle->hal->cap.at_speed)
                                 RETURN(Status_GcodeUnsupportedCommand);
+#if HAAS_MILL_GCODE_ENABLE
+                            pending_canned.rapid_retract = Off;
+#else
                             gc_state.canned.rapid_retract = Off;
+#endif
                         }
                         if(gc_block.words.p) {
                             if(gc_block.values.p < 0.0f)
                                 RETURN(Status_NegativeValue);
+#if HAAS_MILL_GCODE_ENABLE
+                            if(gc_block.modal.motion == MotionMode_CannedCycle82 &&
+                               p_is_literal && !p_has_decimal && gc_block.values.p != 0.0f)
+                                RETURN(Status_BadNumberFormat);
+#endif
+#if HAAS_MILL_GCODE_ENABLE
+                            pending_canned.dwell = gc_block.values.p;
+#else
                             gc_state.canned.dwell = gc_block.values.p;
+#endif
                             gc_block.words.p = Off; // Remove single-meaning value word.
                         } else if(gc_parser_flags.canned_cycle_change)
                             RETURN(Status_GcodeValueWordMissing);
@@ -3564,9 +4882,15 @@ status_code_t gc_execute_block (char *block)
 
                     case MotionMode_CannedCycle85:
                     case MotionMode_CannedCycle81:
+#if HAAS_MILL_GCODE_ENABLE
+                        pending_canned.delta = - pending_canned.xyz[plane.axis_linear] + pending_canned.retract_position;
+                        if(gc_block.modal.motion == MotionMode_CannedCycle85)
+                            pending_canned.rapid_retract = Off;
+#else
                         gc_state.canned.delta = - gc_state.canned.xyz[plane.axis_linear] + gc_state.canned.retract_position;
                         if(gc_block.modal.motion == MotionMode_CannedCycle85)
                             gc_state.canned.rapid_retract = Off;
+#endif
                         break;
 
                     case MotionMode_DrillChipBreak:
@@ -3574,11 +4898,22 @@ status_code_t gc_execute_block (char *block)
                         if(gc_block.words.q) {
                             if(gc_block.values.q <= 0.0f)
                                 RETURN(Status_NegativeValue); // [Q <= 0]
+#if HAAS_MILL_GCODE_ENABLE
+                            pending_canned.delta = gc_block.values.q * (gc_block.modal.units_imperial ? MM_PER_INCH : 1.0f);
+#else
                             gc_state.canned.delta = gc_block.values.q * (gc_block.modal.units_imperial ? MM_PER_INCH : 1.0f);
+#endif
                             gc_block.words.q = Off; // Remove single-meaning value word.
                         } else if(gc_parser_flags.canned_cycle_change)
                             RETURN(Status_GcodeValueWordMissing);
+#if HAAS_MILL_GCODE_ENABLE
+                        // Haas G73/G83 have no dwell unless an explicitly
+                        // supported P form is programmed. This profile accepts
+                        // Q-only peck cycles, so the dwell is exactly zero.
+                        pending_canned.dwell = 0.0f;
+#else
                         gc_state.canned.dwell = 0.25f;
+#endif
                         break;
 
                     default:
@@ -3972,11 +5307,50 @@ status_code_t gc_execute_block (char *block)
     }
 #endif
 
+#if HAAS_MILL_GCODE_ENABLE
+    // Haas executes M commands at the end of a block. grblHAL's native
+    // execution order differs, so fail closed when that ordering is
+    // observable instead of changing the toolpath semantics.
+    if(mcode_count) {
+        modal_groups_t g_words = command_words;
+        g_words.mask &= ~m_groups.mask;
+
+        if(gc_block.macro_call == MacroCall_Local97 || gc_block.macro_call == MacroCall_NonModal98)
+            g_words.G16 = Off; // M97/M98 use the macro G-group internally.
+
+        if(g_words.mask || axis_words.mask || axis_command == AxisCommand_MotionMode)
+            RETURN(Status_GcodeUnsupportedCommand);
+    }
+#endif
+
     if(axis_command)
         gc_block.words.mask &= ~axis_words_mask.mask; // Remove axis words.
 
     if(gc_block.words.mask)
         RETURN(Status_GcodeUnusedWords); // [Unused words]
+
+    bool check_mode = state_get() == STATE_CHECK_MODE;
+
+#if HAAS_MILL_GCODE_ENABLE
+    if(tool_register_write_pending && (check_mode || hal.stream.state.m98_macro_prescan)) {
+        status_code_t status = haas_tool_register_shadow_set(&pending_tool_register);
+        if(status != Status_OK)
+            RETURN(status);
+    }
+
+    if(hal.stream.state.m98_macro_prescan) {
+        // A provider pre-scan must validate and index, never execute or commit
+        // the trailing subprogram body's modal state. Runtime will execute the
+        // body after a real M97 call.
+        if(gc_block.macro_call == MacroCall_Local97)
+            RETURN(macro_add_local((line_number_t)gc_block.values.p, (line_number_t)gc_block.values.n, hal.stream.file));
+#if HAAS_MILL_NATIVE_M98_ENABLE
+        if(gc_block.macro_call == MacroCall_NonModal98)
+            RETURN(macro_add((macro_id_t)gc_block.values.p, (line_number_t)gc_block.values.n, hal.stream.file));
+#endif
+        return Status_OK;
+    }
+#endif
 
     /* -------------------------------------------------------------------------------------
      STEP 4: EXECUTE!!
@@ -3990,7 +5364,12 @@ status_code_t gc_execute_block (char *block)
     plan_data.overrides = gc_state.modal.override_ctrl;
     plan_data.condition.target_validated = plan_data.condition.target_valid = sys.soft_limits.mask == 0;
 #if ENABLE_ACCELERATION_PROFILES
+#if HAAS_MILL_GCODE_ENABLE
+    plan_data.acceleration_factor = gc_block.modal.acceleration_factor;
+    plan_data.junction_deviation = gc_block.modal.junction_deviation;
+#else
     plan_data.acceleration_factor = gc_state.modal.acceleration_factor;
+#endif
 #endif
 
     // Intercept jog commands and complete error checking for valid jog commands and execute.
@@ -4024,7 +5403,35 @@ status_code_t gc_execute_block (char *block)
         RETURN((status_code_t)int_value);
     }
 
-    bool check_mode = state_get() == STATE_CHECK_MODE;
+#if HAAS_MILL_GCODE_ENABLE
+    // Program writes are suppressed in check mode and file pre-scan. The
+    // latter returned before STEP 4; the former keeps validation read-only.
+    if(tool_register_write_pending && !check_mode && !grbl.tool_table.set_tool(&pending_tool_register))
+        RETURN(Status_ToolTableWriteFailed);
+
+    // Commit canned-cycle cache only after every parser, unused-word and jog
+    // validation has succeeded. A rejected modal peck block must not alter the
+    // Q/R/depth state used by the next hole.
+    gc_state.canned = pending_canned;
+
+    if(scaling_change_pending) {
+        axes_signals_t previous_scaling = gc_get_g51_state();
+        bool mode_changed = gc_state.modal.scaling_active != gc_block.modal.scaling_active;
+
+        scale_factor = pending_scale_factor;
+        gc_state.modal.scaling_active = gc_block.modal.scaling_active;
+
+        if(mode_changed || previous_scaling.value != gc_get_g51_state().value)
+            report_add_realtime(Report_Scaling);
+    }
+
+#if ENABLE_ACCELERATION_PROFILES
+    if(gc_block.non_modal_command == NonModal_SetAccelerationProfile) {
+        gc_state.modal.acceleration_factor = gc_block.modal.acceleration_factor;
+        gc_state.modal.junction_deviation = gc_block.modal.junction_deviation;
+    }
+#endif
+#endif
 
     if(command_words.G16) switch(gc_block.macro_call) {
 
@@ -4110,9 +5517,11 @@ status_code_t gc_execute_block (char *block)
 
     if(sspindle->rpm != gc_block.values.s || gc_parser_flags.spindle_force_sync) {
         if(sspindle->state.on && !gc_parser_flags.laser_is_motion) {
-            sspindle->hal->param->rpm = gc_block.values.s;
-            protocol_buffer_synchronize();
-            spindle_set_state(sspindle->hal, sspindle->state, gc_parser_flags.laser_disable ? 0.0f : gc_block.values.s);
+            if(!check_mode) {
+                sspindle->hal->param->rpm = gc_block.values.s;
+                protocol_buffer_synchronize();
+                spindle_set_state(sspindle->hal, sspindle->state, gc_parser_flags.laser_disable ? 0.0f : gc_block.values.s);
+            }
         }
         sspindle->rpm = gc_block.values.s; // Update spindle speed state.
     }
@@ -4204,6 +5613,14 @@ status_code_t gc_execute_block (char *block)
 
         protocol_buffer_synchronize();
 
+#if HAAS_MILL_GCODE_ENABLE
+        // Haas M06 stops spindle and coolant before control is handed to the
+        // configured ATC or manual tool-change implementation. Z positioning
+        // and spindle orientation remain machine/driver responsibilities.
+        gc_spindle_off();
+        gc_coolant((coolant_state_t){0});
+#endif
+
         if(plan_data.message) {
             gc_output_message(plan_data.message);
             plan_data.message = NULL;
@@ -4268,6 +5685,14 @@ status_code_t gc_execute_block (char *block)
 
                     if((spindle_ok = sys_spindle->state.value != gc_block.spindle_modal.state.value)) {
 
+#if HAAS_MILL_GCODE_ENABLE
+                        if(check_mode) {
+                            sys_spindle->state = gc_block.spindle_modal.state;
+                            spindle_ok = true;
+                            if(sys_spindle->state.on)
+                                sspindle = sys_spindle;
+                        } else
+#endif
                         if((spindle_ok = spindle_set_state_synced(sys_spindle->hal, gc_block.spindle_modal.state, sys_spindle->rpm, sys_spindle->rpm_mode))) {
                             if((sys_spindle->state = sys_spindle->hal->param->state = gc_block.spindle_modal.state).on)
                                 sspindle = sys_spindle;
@@ -4287,13 +5712,20 @@ status_code_t gc_execute_block (char *block)
 
         if((spindle_ok = sspindle->state.value != gc_block.spindle_modal.state.value)) {
 
+#if HAAS_MILL_GCODE_ENABLE
+            if(check_mode) {
+                sspindle->state = gc_block.spindle_modal.state;
+                spindle_ok = true;
+            } else
+#endif
             if((spindle_ok = spindle_set_state_synced(sspindle->hal, gc_block.spindle_modal.state, plan_data.spindle.rpm, sspindle->rpm_mode)))
                 sspindle->state = sspindle->hal->param->state = gc_block.spindle_modal.state;
 
             spindle_event = !spindle_ok;
         }
 
-        sys.override.control.spindle_wait_disable = Off;
+        if(!check_mode)
+            sys.override.control.spindle_wait_disable = Off;
 
         if(spindle_event && grbl.on_spindle_programmed)
             grbl.on_spindle_programmed(sspindle->hal, sspindle->state, plan_data.spindle.rpm, sspindle->rpm_mode);
@@ -4600,7 +6032,14 @@ status_code_t gc_execute_block (char *block)
 #endif // N_AXIS > 3
             mc_line(coord_system.data.coord.values, &plan_data);
             memcpy(gc_state.position, coord_system.data.coord.values, sizeof(coord_data_t));
+#if HAAS_MILL_GCODE_ENABLE
+            // Haas G28 cancels tool length compensation after the optional
+            // intermediate and machine-zero moves have completed.
+            tool_offset_apply(ToolLengthOffset_Cancel, 0, NULL, (axes_signals_t){0});
+#endif
+#if !HAAS_MILL_GCODE_ENABLE
             set_scaling(1.0f);
+#endif
             break;
 
         case NonModal_SetHome_0:
@@ -4931,6 +6370,23 @@ status_code_t gc_execute_block (char *block)
             break;
 #endif
 
+#if HAAS_MILL_GCODE_ENABLE
+        case MacroCall_Local97:
+            if(check_mode) {
+                status_code_t status = macro_add_local((line_number_t)gc_block.values.p, (line_number_t)gc_block.values.n, hal.stream.file);
+
+                if(status == Status_OK && hal.stream.file)
+                    haas_file_m97_seen = true;
+
+                RETURN(status);
+            } else {
+                if(hal.stream.file)
+                    haas_file_m97_seen = true;
+                RETURN(macro_call_local((line_number_t)gc_block.values.p, (line_number_t)gc_block.values.n, (uint8_t)gc_block.values.l));
+            }
+            break;
+#endif
+
         case MacroCall_NonModal98:
             if(check_mode) {
                 RETURN(macro_add((macro_id_t)gc_block.values.p, (line_number_t)gc_block.values.n, hal.stream.file));
@@ -4954,11 +6410,30 @@ status_code_t gc_execute_block (char *block)
         protocol_buffer_synchronize(); // Sync and finish all remaining buffered motions before moving on.
 
         if(gc_state.modal.program_flow == ProgramFlow_Return) {
+#if HAAS_MILL_GCODE_ENABLE
+            bool local_return = false;
+            status_code_t local_status = macro_return_local(&local_return);
+
+            if(local_status != Status_OK)
+                RETURN(local_status);
+
+            if(!local_return) {
+#endif
             if(grbl.on_macro_return)
                 grbl.on_macro_return();
             else if(grbl.on_program_completed)
                 grbl.on_program_completed(gc_state.modal.program_flow, check_mode);
+#if HAAS_MILL_GCODE_ENABLE
+            }
+#endif
         } else if(gc_state.modal.program_flow == ProgramFlow_Paused || gc_block.modal.program_flow == ProgramFlow_OptionalStop || gc_block.modal.program_flow == ProgramFlow_CompletedM60 || sys.flags.single_block) {
+
+#if HAAS_MILL_GCODE_ENABLE
+            if(!check_mode && (gc_state.modal.program_flow == ProgramFlow_Paused || gc_block.modal.program_flow == ProgramFlow_OptionalStop)) {
+                gc_spindle_off();
+                gc_coolant((coolant_state_t){0});
+            }
+#endif
 
             status_code_t status = grbl.on_program_paused ? grbl.on_program_paused(gc_state.modal.program_flow, check_mode) : Status_Unhandled;
             if(!(status == Status_Handled || status == Status_Unhandled)) {
@@ -4981,12 +6456,16 @@ status_code_t gc_execute_block (char *block)
             // and [M-code 7,8,9] reset to [G1,G17,G90,G94,G40,G54,M5,M9,M48]. The remaining modal groups
             // [G-code 4,6,8,10,13,14,15] and [M-code 4,5,6] and the modal words [F,S,T,H] do not reset.
 
+#if !HAAS_MILL_GCODE_ENABLE
             if(!check_mode && gc_block.modal.program_flow == ProgramFlow_CompletedM30 && hal.pallet_shuttle)
                 hal.pallet_shuttle();
+#endif
 
             gc_state.file_run = false;
             gc_state.modal.motion = MotionMode_Linear;
-            gc_block.modal.canned_cycle_active = false;
+            gc_state.modal.canned_cycle_active = false;
+            gc_state.modal.retract_mode = CCRetractMode_Previous;
+            gc_state.canned.retract_mode = CCRetractMode_Previous;
             gc_state.modal.plane_select = PlaneSelect_XY;
 //            gc_state.modal.plane_select = settings.flags.lathe_mode ? PlaneSelect_ZX : PlaneSelect_XY;
             gc_state.modal.distance_incremental = false;
@@ -5005,32 +6484,42 @@ status_code_t gc_execute_block (char *block)
             gc_state.modal.coolant = (coolant_state_t){0};
             gc_state.modal.override_ctrl.feed_rates_disable = Off;
             gc_state.modal.override_ctrl.spindle_rpm_disable = Off;
+#if HAAS_MILL_GCODE_ENABLE
+            set_scaling(1.0f);
+            tool_offset_apply(ToolLengthOffset_Cancel, 0, NULL, (axes_signals_t){0});
+#endif
 #if ENABLE_ACCELERATION_PROFILES
             gc_state.modal.acceleration_factor = gc_get_accel_factor(0);
+#if HAAS_MILL_GCODE_ENABLE
+            gc_state.modal.junction_deviation = -1.0f;
+#endif
 #endif
             for(idx = 0; idx < N_SYS_SPINDLE; idx++) {
                 if(gc_state.modal.spindle[idx].hal) {
                     gc_state.modal.spindle[idx].css = NULL;
                     gc_state.modal.spindle[idx].state = (spindle_state_t){0};
                     gc_state.modal.spindle[idx].rpm_mode = SpindleSpeedMode_RPM; // NOTE: not compliant with linuxcnc (?)
-                    gc_state.modal.spindle[idx].hal->param->state.override_disable = Off;
+                    if(!check_mode)
+                        gc_state.modal.spindle[idx].hal->param->state.override_disable = Off;
 #if N_SYS_SPINDLE > 1
-                    if(settings.flags.restore_overrides)
+                    if(!check_mode && settings.flags.restore_overrides)
                         gc_state.modal.spindle[idx].hal->param->override_pct = DEFAULT_SPINDLE_RPM_OVERRIDE;
 #endif
                 }
             }
 #if N_SYS_SPINDLE == 1
-            if(settings.flags.restore_overrides)
+            if(!check_mode && settings.flags.restore_overrides)
                 sspindle->hal->param->override_pct = DEFAULT_SPINDLE_RPM_OVERRIDE;
 #endif
             if(settings.parking.flags.enabled)
                 gc_state.modal.override_ctrl.parking_disable = settings.parking.flags.enable_override_control &&
                                                                 settings.parking.flags.deactivate_upon_init;
-            sys.override.control = gc_state.modal.override_ctrl;
+            if(!check_mode) {
+                sys.override.control = gc_state.modal.override_ctrl;
 
-            if(settings.flags.restore_overrides)
-                plan_feed_override(DEFAULT_FEED_OVERRIDE, DEFAULT_RAPID_OVERRIDE);
+                if(settings.flags.restore_overrides)
+                    plan_feed_override(DEFAULT_FEED_OVERRIDE, DEFAULT_RAPID_OVERRIDE);
+            }
 
             // Execute coordinate change and spindle/coolant stop.
             if(!check_mode) {
@@ -5040,7 +6529,7 @@ status_code_t gc_execute_block (char *block)
                     RETURN(Status_SettingReadFail);
                 }
 
-#if COMPATIBILITY_LEVEL <= 1
+#if COMPATIBILITY_LEVEL <= 1 && !HAAS_MILL_GCODE_ENABLE
                 if(!settings.flags.g92_is_volatile) {
                     coord_system_data_t g92_offset_stored;
                     if(settings_read_coord_data(CoordinateSystem_G92, &g92_offset_stored) && !isequal_position_vector(g92_offset_stored.coord.values, gc_state.g92_offset.coord.values))
@@ -5058,6 +6547,16 @@ status_code_t gc_execute_block (char *block)
 
             if(grbl.on_program_completed)
                 grbl.on_program_completed(gc_state.modal.program_flow, check_mode);
+
+#if HAAS_MILL_GCODE_ENABLE
+            // The SD provider enables its second-pass scan from this callback.
+            // Arm transition validation immediately so an empty tail still
+            // restores the file-open state and checks unresolved M97 targets.
+            if(check_mode && hal.stream.state.m98_macro_prescan) {
+                m97_prescan_pending = true;
+                m97_prescan_file = hal.stream.file;
+            }
+#endif
 
             // Clear any pending output commands etc...
             gc_at_exit(hal.stream.state.m98_macro_prescan ? Status_Handled : Status_UserException);
@@ -5082,4 +6581,105 @@ status_code_t gc_execute_block (char *block)
     // TODO: % to denote start of program.
 
     return Status_OK;
+}
+
+status_code_t gc_execute_block (char *block)
+{
+#if HAAS_MILL_GCODE_ENABLE
+    if(haas_file_snapshot == hal.stream.file && !haas_file_termination_valid) {
+        haas_file_restore_snapshot(hal.stream.file);
+        return gc_at_exit(Status_FileReadError);
+    }
+
+    // Some providers rewind and leave CHECK_MODE before returning the
+    // synthetic LF that terminates an unterminated final line. The original
+    // target position is already lost at that point, so neither executing nor
+    // indexing the buffered line is safe. A tracked file at VFS position zero
+    // must be failed closed; well-formed streamed lines advance the position
+    // before they are handed to the parser.
+    if(haas_file_snapshot == hal.stream.file && state_get() != STATE_CHECK_MODE &&
+       !hal.stream.state.m98_macro_prescan && *block != '\0' &&
+       (haas_file_check_seen || m97_prescan_pending) &&
+       macro_file_seekable(hal.stream.file) && vfs_tell(hal.stream.file) == 0) {
+        // The provider has already left CHECK_MODE, so gc_at_exit() cannot
+        // recognize this as a failed validation pass. Restore explicitly
+        // before it clears the snapshot/namespace.
+        haas_file_restore_snapshot(hal.stream.file);
+        return gc_at_exit(Status_FileReadError);
+    }
+
+    // The SD provider normally marks its second pass with m98_macro_prescan,
+    // but a file without M02/M30 can transition directly from CHECK to IDLE.
+    // Observe the streamed-file lifecycle as well so that path cannot leak
+    // simulated units, position, tool or modal state into live execution.
+    if(haas_file_snapshot == hal.stream.file) {
+        if(state_get() == STATE_CHECK_MODE)
+            haas_file_check_seen = true;
+        else if(haas_file_check_seen && !hal.stream.state.m98_macro_prescan && !m97_prescan_pending) {
+            m97_prescan_pending = true;
+            m97_prescan_file = hal.stream.file;
+            haas_file_check_seen = false;
+        }
+    }
+
+    if(hal.stream.state.m98_macro_prescan) {
+        parser_state_t parser_snapshot = gc_state;
+        scale_factor_t scaling_snapshot = scale_factor;
+        tool_data_t *pending_tool_snapshot = pending_tool;
+        output_command_t *output_commands_snapshot = output_commands;
+
+        m97_prescan_pending = true;
+        m97_prescan_file = hal.stream.file;
+
+        status_code_t status = gc_execute_block_internal(block);
+
+        if(status == Status_OK || status == Status_Handled) {
+            // STEP 3 has a few legacy validation-time state writes. Restore
+            // them transactionally; label/registry updates remain.
+            gc_state = parser_snapshot;
+            scale_factor = scaling_snapshot;
+            pending_tool = pending_tool_snapshot;
+            output_commands = output_commands_snapshot;
+        } else {
+            // gc_at_exit() already restored the file-open baseline before it
+            // cleared the failed scan's namespace. Do not overwrite that
+            // restore with the pre-block tail snapshot.
+            m97_prescan_pending = false;
+            m97_prescan_file = NULL;
+        }
+
+        return status;
+    }
+
+    if(m97_prescan_pending) {
+        vfs_file_t *prescan_file = m97_prescan_file;
+        m97_prescan_pending = false;
+        m97_prescan_file = NULL;
+
+        if(hal.stream.file != prescan_file)
+            return gc_at_exit(Status_FileReadError);
+
+        if(haas_file_snapshot != prescan_file)
+            return gc_at_exit(Status_FileReadError);
+
+        // The provider's initial CHECK_MODE pass is validation, not a dry
+        // execution whose simulated state may seed live runtime.
+        if(!haas_file_restore_snapshot(prescan_file))
+            return gc_at_exit(Status_FileReadError);
+
+        status_code_t status = macro_local_validate(prescan_file);
+        if(status != Status_OK)
+            return gc_at_exit(status); // Reject before the first runtime block can move.
+
+        // The transition is complete. Keep the indexed labels themselves,
+        // but retire the one-shot snapshot so later runtime blocks cannot
+        // accidentally re-arm and rewind modal state a second time.
+        haas_tool_register_shadow_clear();
+        haas_file_m97_seen = false;
+        haas_file_check_seen = false;
+        haas_file_snapshot = NULL;
+    }
+#endif
+
+    return gc_execute_block_internal(block);
 }

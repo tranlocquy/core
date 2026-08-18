@@ -135,6 +135,9 @@ typedef struct {
 #endif
 #if ENABLE_ACCELERATION_PROFILES
     float acceleration_factor;        // Stores the currently used acceleration factor.
+#if HAAS_MILL_GCODE_ENABLE
+    float junction_deviation;         // G187 E analogue, -1 selects settings.junction_deviation.
+#endif
 #endif
 #if ENABLE_PATH_BLENDING
     float path_tolerance;           //!< Path blending tolerance.
@@ -160,6 +163,10 @@ typedef struct {
                                     // from g-code position for movements requiring multiple line motions,
                                     // i.e. arcs, canned cycles, and backlash compensation.
   float previous_unit_vec[N_AXIS];  // Unit vector of previous path line segment
+#if HAAS_MILL_GCODE_ENABLE
+  float previous_acceleration_factor; // Conservative factor at the previous programmed junction segment.
+  float previous_junction_deviation;  // G187 E value on the previous segment; -1 selects the configured default.
+#endif
   float previous_nominal_speed;     // Nominal speed of previous path line segment
   float actual_rpm;                 // Updated when in units per revolution blocks (G95) mode.
   struct {

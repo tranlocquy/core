@@ -185,7 +185,7 @@ FLASHMEM static nvs_transfer_result_t memcpy_to_ram (uint32_t destination, uint8
                     break;
 #if N_TOOLS
                 case NVS_GROUP_TOOLS:
-                    settings_dirty.tool_data |= (1 << target[idx].offset);
+                    settings_dirty.tool_data |= bit(target[idx].offset);
                     break;
 #endif
                 case NVS_GROUP_PARAMETERS:
@@ -338,7 +338,8 @@ FLASHMEM void nvs_buffer_sync_physical (void)
         if(settings_dirty.build_info)
             settings_dirty.build_info = physical_nvs.memcpy_to_nvs(NVS_ADDR_BUILD_INFO, (uint8_t *)(nvsbuffer.addr + NVS_ADDR_BUILD_INFO), sizeof(stored_line_t) + NVS_CRC_BYTES, false) != NVS_TransferResult_OK;
 
-        uint_fast8_t idx = N_STARTUP_LINE, offset;
+        uint_fast8_t idx = N_STARTUP_LINE;
+        nvs_address_t offset;
         if(settings_dirty.startup_lines) do {
             idx--;
             if(bit_istrue(settings_dirty.startup_lines, bit(idx))) {

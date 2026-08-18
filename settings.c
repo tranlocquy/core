@@ -96,6 +96,9 @@ PROGMEM static const settings_t defaults = {
     .flags.keep_rapids_override_on_reset = DEFAULT_KEEP_RAPIDS_OVR_ON_RESET,
     .flags.keep_feed_override_on_reset = DEFAULT_KEEP_FEED_OVR_ON_RESET,
     .flags.tool_persistent = DEFAULT_PERSIST_TOOL,
+#if HAAS_MILL_GCODE_ENABLE
+    .flags.m98_prescan_enable = On,
+#endif
 #if defined(ROTARY_FIX) // for backwards compatibility
     .flags.rotary_fix_enable = On,
 #else
@@ -2822,10 +2825,22 @@ static tool_data_t tool_data[N_TOOLS + 1];
 // Write selected tool data to persistent storage.
 FLASHMEM static bool settings_set_tool_data (tool_data_t *tool)
 {
+#if HAAS_MILL_GCODE_ENABLE
+    nvs_io_t *physical_nvs = nvs_buffer_get_physical();
+    bool ok = tool && tool->tool_id > 0 && tool->tool_id <= N_TOOLS &&
+              physical_nvs && physical_nvs->type != NVS_None &&
+              hal.nvs.type != NVS_None && hal.nvs.memcpy_to_nvs &&
+              hal.nvs.memcpy_to_nvs(NVS_ADDR_TOOL_TABLE + (tool->tool_id - 1) * (sizeof(tool_data_t) + NVS_CRC_BYTES),
+                                    (uint8_t *)tool, sizeof(tool_data_t), true) == NVS_TransferResult_OK;
+
+    if(ok)
+        memcpy(&tool_data[tool->tool_id], tool, sizeof(tool_data_t));
+#else
     bool ok = tool->tool_id <= N_TOOLS;
 
     if(ok && tool->tool_id && hal.nvs.type != NVS_None)
         hal.nvs.memcpy_to_nvs(NVS_ADDR_TOOL_TABLE + (tool->tool_id - 1) * (sizeof(tool_data_t) + NVS_CRC_BYTES), (uint8_t *)tool, sizeof(tool_data_t), true);
+#endif
 
     return ok;
 }
@@ -2853,15 +2868,16 @@ FLASHMEM static tool_table_entry_t *settings_get_tool_data (tool_id_t tool_id)
 FLASHMEM static bool settings_clear_tool_data (void)
 {
     uint_fast8_t idx;
+    bool ok = true;
 
     tool_data_t tool_data;
     memset(&tool_data, 0, sizeof(tool_data_t));
     for (idx = 1; idx <= N_TOOLS; idx++) {
         tool_data.tool_id = (tool_id_t)idx;
-        settings_set_tool_data(&tool_data);
+        ok = settings_set_tool_data(&tool_data) && ok;
     }
 
-    return true;
+    return ok;
 }
 
 #else
@@ -2948,7 +2964,14 @@ FLASHMEM void settings_restore (settings_restore_t restore)
     if(restore.parameters) {
         for(idx = 0; idx < N_CoordinateSystems; idx++)
             gc_clear_offset((coord_system_id_t)idx);
+#if HAAS_MILL_GCODE_ENABLE
+        if(grbl.tool_table.clear)
+            grbl.tool_table.clear();
 #if N_TOOLS
+        else
+            settings_clear_tool_data();
+#endif
+#elif N_TOOLS
         settings_clear_tool_data();
 #endif
     }
